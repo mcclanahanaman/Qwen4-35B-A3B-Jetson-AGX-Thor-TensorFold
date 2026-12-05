@@ -1,0 +1,496 @@
+From e1060de7987319094d3a528d250e51a74b900f82 Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:50:35 -0500
+Subject: [PATCH 14/17] feat(thor): bit-exact decode qmmf 20-SM occupancy (HC
+ down unclustered sk=8, BN=32 fused) + multi-block fn_row_topk
+
+---
+ zig/kernels/cuda/flashnext_mtp.cu            | 144 +++++++++++++++++++
+ zig/kernels/cuda/qmmf.cu                     |   7 +
+ zig/src/cuda/qmmf.zig                        |   5 +-
+ zig/src/cuda/qmmf_bm48.zig                   |  83 ++++++++++-
+ zig/src/cuda/root.zig                        |   1 +
+ zig/src/families/flashnext/cuda_batch_hc.zig |  11 +-
+ zig/src/families/flashnext/cuda_mtp.zig      |   9 +-
+ zig/src/families/flashnext/cuda_mtp_draw.zig |  45 ++++++
+ 8 files changed, 292 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_mtp.cu b/zig/kernels/cuda/flashnext_mtp.cu
+index 8df7b4b40..6d108736b 100644
+--- a/zig/kernels/cuda/flashnext_mtp.cu
++++ b/zig/kernels/cuda/flashnext_mtp.cu
+@@ -225,4 +225,148 @@ extern "C" __global__ void __launch_bounds__(1024) fn_row_topk(const __nv_bfloat
+     if (t == 0 && row_bad) oc[0] = -1;
+ }
+ 
++namespace fn_mtp {
++constexpr int TOPK_PARTS = 20;
++constexpr int TOPK_CAND = 512;
++
++static __device__ __forceinline__ unsigned long long block_max_u64(unsigned long long v, unsigned long long* sm) {
++    for (int o = 16; o; o >>= 1) {
++        const unsigned long long ov = __shfl_xor_sync(0xffffffffu, v, o);
++        if (ov > v) v = ov;
++    }
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    if (lane == 0) sm[warp] = v;
++    __syncthreads();
++    if (warp == 0) {
++        v = lane < 8 ? sm[lane] : 0ull;
++        for (int o = 4; o; o >>= 1) {
++            const unsigned long long ov = __shfl_xor_sync(0xffffffffu, v, o);
++            if (ov > v) v = ov;
++        }
++        if (lane == 0) sm[0] = v;
++    }
++    __syncthreads();
++    return sm[0];
++}
++}  // namespace fn_mtp
++
++// Multi-block exact top-K stage 1: grid (rows, 20), block 256. Each block extracts exact top-K keys
++// ((order_key << 32) | ~col) over its slice with zero shared-memory histogram atomics.
++extern "C" __global__ void __launch_bounds__(256) fn_row_topk_part(
++    const __nv_bfloat16* __restrict__ L, int V, long long ld, int K,
++    unsigned long long* __restrict__ part_key, int* __restrict__ part_bad) {
++    using namespace fn_mtp;
++    const int r = blockIdx.x, p = blockIdx.y, tid = threadIdx.x;
++    const unsigned short* row = reinterpret_cast<const unsigned short*>(L + static_cast<long long>(r) * ld);
++    const int per = (V + TOPK_PARTS - 1) / TOPK_PARTS;
++    const int lo = p * per, hi = min(V, lo + per);
++    unsigned long long best = 0ull;
++    int bad = 0;
++    for (int i = lo + tid; i < hi; i += 256) {
++        const unsigned short u = row[i];
++        bad |= ((u & 0x7fffu) > 0x7f80u) | (u == 0x7f80u);
++        const unsigned long long k = (static_cast<unsigned long long>(order_key(u)) << 32) | (0xffffffffu - static_cast<unsigned int>(i));
++        if (k > best) best = k;
++    }
++    const int any_bad = __syncthreads_or(bad);
++    if (tid == 0) part_bad[r * TOPK_PARTS + p] = any_bad;
++
++    __shared__ unsigned long long tbest[256];
++    __shared__ unsigned long long cand[TOPK_CAND];
++    __shared__ unsigned long long s_thr;
++    __shared__ unsigned long long s_red[8];
++    __shared__ unsigned int s_cnt;
++    tbest[tid] = best;
++    if (tid == 0) {
++        s_thr = 0ull;
++        s_cnt = 0u;
++    }
++    __syncthreads();
++
++    // K-th largest per-thread maximum is an exact lower bound on the slice's K-th largest element.
++    int rank = 0;
++    if (best != 0ull) {
++        for (int j = 0; j < 256; ++j) rank += (tbest[j] > best);
++        if (rank == K - 1) s_thr = best;
++    }
++    __syncthreads();
++    const unsigned long long thr = s_thr;
++
++    if (best != 0ull && best >= thr) {
++        for (int i = lo + tid; i < hi; i += 256) {
++            const unsigned long long k = (static_cast<unsigned long long>(order_key(row[i])) << 32) | (0xffffffffu - static_cast<unsigned int>(i));
++            if (k >= thr) {
++                const unsigned int at = atomicAdd(&s_cnt, 1u);
++                if (at < TOPK_CAND) cand[at] = k;
++            }
++        }
++    }
++    __syncthreads();
++    const unsigned int cnt = s_cnt;
++    unsigned long long* out = part_key + (static_cast<long long>(r) * TOPK_PARTS + p) * K;
++    if (cnt <= TOPK_CAND) {
++        unsigned long long c0 = tid < cnt ? cand[tid] : 0ull;
++        unsigned long long c1 = tid + 256 < cnt ? cand[tid + 256] : 0ull;
++        for (int j = 0; j < K; ++j) {
++            const unsigned long long v = c0 > c1 ? c0 : c1;
++            const unsigned long long top = block_max_u64(v, s_red);
++            if (tid == 0) out[j] = top;
++            if (c0 == top) c0 = 0ull;
++            else if (c1 == top) c1 = 0ull;
++        }
++    } else {
++        // Adversarial overflow fallback: exact K passes over active threads (tbest >= thr), guaranteed exact.
++        unsigned long long ceil_k = ~0ull;
++        for (int j = 0; j < K; ++j) {
++            unsigned long long loc = 0ull;
++            if (best != 0ull && best >= thr) {
++                for (int i = lo + tid; i < hi; i += 256) {
++                    const unsigned long long k = (static_cast<unsigned long long>(order_key(row[i])) << 32) | (0xffffffffu - static_cast<unsigned int>(i));
++                    if (k < ceil_k && k > loc) loc = k;
++                }
++            }
++            const unsigned long long top = block_max_u64(loc, s_red);
++            if (tid == 0) out[j] = top;
++            ceil_k = top;
++        }
++    }
++}
++
++// Multi-block exact top-K stage 2: grid (rows, 1), block 256. Merges 20*K (<= 1280) keys into exact top-K.
++extern "C" __global__ void __launch_bounds__(256) fn_row_topk_merge(
++    const __nv_bfloat16* __restrict__ L, long long ld, int K,
++    const unsigned long long* __restrict__ part_key, const int* __restrict__ part_bad,
++    unsigned short* __restrict__ out_v, int* __restrict__ out_c) {
++    using namespace fn_mtp;
++    const int r = blockIdx.x, tid = threadIdx.x;
++    const unsigned short* row = reinterpret_cast<const unsigned short*>(L + static_cast<long long>(r) * ld);
++    unsigned short* ov = out_v + static_cast<long long>(r) * K;
++    int* oc = out_c + static_cast<long long>(r) * K;
++    const int bad = tid < TOPK_PARTS ? part_bad[r * TOPK_PARTS + tid] : 0;
++    const int row_bad = __syncthreads_or(bad);
++    const int total = TOPK_PARTS * K;
++    const unsigned long long* pk = part_key + static_cast<long long>(r) * total;
++    unsigned long long kv[5];
++#pragma unroll
++    for (int e = 0; e < 5; ++e) {
++        const int idx = tid + e * 256;
++        kv[e] = idx < total ? pk[idx] : 0ull;
++    }
++    __shared__ unsigned long long s_red[8];
++    for (int j = 0; j < K; ++j) {
++        unsigned long long v = kv[0];
++#pragma unroll
++        for (int e = 1; e < 5; ++e) if (kv[e] > v) v = kv[e];
++        const unsigned long long top = block_max_u64(v, s_red);
++        if (tid == 0) {
++            const int col = static_cast<int>(0xffffffffu - static_cast<unsigned int>(top & 0xffffffffull));
++            ov[j] = row[col];
++            oc[j] = col;
++        }
++#pragma unroll
++        for (int e = 0; e < 5; ++e) if (kv[e] == top) kv[e] = 0ull;
++    }
++    if (tid == 0 && row_bad) oc[0] = -1;
++}
++
+ #include "flashnext_head2.cuh"
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 25443636c..a8b85c2d8 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -301,6 +301,13 @@ FUSE_DECODE(BF16, 16, true)
+ FUSE_DECODE(BF16, 32, false)
+ FUSE_DECODE(BF16, 32, true)
+ #undef FUSE_DECODE
++// Half-column fused decode (BN=32, BM=16): doubles CTAs (32->64 on N=2048) on 20 SMs, identical slice order.
++#define FUSE_HALF(MODE, F32) \
++    template __global__ void qmmf_kernel<MODE, 16, 32, 1, 4, 4, F32, false, true>( \
++        const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, \
++        void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++FUSE_HALF(MXFP8, false) FUSE_HALF(MXFP8, true) FUSE_HALF(BF16, false) FUSE_HALF(BF16, true)
++#undef FUSE_HALF
+ // 48-row decode tile (M in 33..48): identical m16n8k16 chains and slice order as BM=64, 25% less padded work.
+ #define BM48_INST(MODE, F32, CLUSTER, FUSE) \
+     template __global__ void qmmf_kernel<MODE, 48, 64, 1, 4, 4, F32, CLUSTER, FUSE>( \
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index a3bc469cd..176bf5f5c 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -305,8 +305,9 @@ pub const Lane = struct {
+         const rows_t = (m + bm - 1) / bm;
+         const fs = l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and hm != null;
+         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
+-        const half = (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
+-        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (use48) @import("qmmf_bm48.zig").pick(l.bm48.?, hm.?, out, p.cluster, fs) else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
++        const fhalf = fs and p.bm == 16 and rows_t * ((w.n + bn - 1) / bn) < l.half_below and @import("qmmf_bm48.zig").hasFuseHalf(l.bm48);
++        const half = fhalf or ((hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below);
++        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (use48) @import("qmmf_bm48.zig").pick(l.bm48.?, hm.?, out, p.cluster, fs) else if (fhalf) @import("qmmf_bm48.zig").pickFuseHalf(l.bm48.?, hm.?, out) else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
+         const cols: usize = if (prompt) 128 else if (half) 32 else bn;
+         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
+         var args: launch_.Args = .{};
+diff --git a/zig/src/cuda/qmmf_bm48.zig b/zig/src/cuda/qmmf_bm48.zig
+index 704dd1505..11018aa06 100644
+--- a/zig/src/cuda/qmmf_bm48.zig
++++ b/zig/src/cuda/qmmf_bm48.zig
+@@ -1,22 +1,28 @@
+-//! 48-row MXFP8/BF16 decode tiles (BM=48), MXFP8 strided shared_down, and cc 11.0 PDL enable (all 100% bit-exact).
++//! 48-row MXFP8/BF16 decode tiles (BM=48), MXFP8 strided shared_down, BN=32 fused decode, unclustered HC down slices, and cc 11.0 PDL (all bit-exact).
+ const std = @import("std");
+ const q = @import("qmmf.zig");
++const launch_ = @import("launch.zig");
++const Stream = @import("stream.zig").Stream;
+ const Driver = @import("driver.zig").Driver;
+ const Function = @import("module.zig").Function;
+ 
+ pub const env = "TF_THOR_QMMF_BM48";
+ pub const pdl_env = "TF_THOR_QMMF_PDL";
+ pub const shared_mx_env = "TF_THOR_SHARED_MX";
++pub const fuse_half_env = "TF_THOR_FUSE_HALF";
++pub const hc_uncluster_env = "TF_THOR_HC_UNCLUSTER";
+ 
+ pub const shared_mx_symbols = [5][:0]const u8{
+     "tf_qmmf_shared_mx16_half", "tf_qmmf_shared_mx16", "tf_qmmf_shared_mx32", "tf_qmmf_shared_mx48", "tf_qmmf_shared_mx64",
+ };
+ 
+-/// Holds the 12 BM=48 kernels plus optional MXFP8 strided shared_down kernels (avoids growing qmmf.zig).
++/// Holds BM=48, MXFP8 strided shared_down, BN=32 fused decode, and cc 11.0 unclustered HC down flag (keeps qmmf.zig <= 600).
+ pub const Set = struct {
+     fns: [2][2][3]Function,
+     has_bm48: bool = false,
+     shared_mx: ?[5]Function = null,
++    fuse_half: ?[2][2]Function = null,
++    hc_uncluster: bool = false,
+ };
+ 
+ fn envOn(name: [:0]const u8) bool {
+@@ -34,11 +40,16 @@ pub fn symbol(comptime mode: q.Mode, comptime cluster: bool, comptime fused: boo
+     return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(wide), @intFromBool(cluster), @intFromBool(fused) });
+ }
+ 
+-/// Load BM=48, MXFP8 strided shared_down, and enable Blackwell PDL on cc 11.0 (all kill-switched and bit-exact).
++pub fn fuseHalfSymbol(comptime mode: q.Mode, comptime wide: bool) [:0]const u8 {
++    const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi16ELi32ELi1ELi4ELi4ELb{d}ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
++    return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(wide) });
++}
++
++/// Load BM=48, MXFP8 strided shared_down, BN=32 fused decode, and enable Blackwell PDL/uncluster on cc 11.0.
+ pub fn apply(l: *q.Lane, d: *const Driver) void {
+     const cap = d.currentCapability() catch 0;
+     if (cap == 110 and envOn(pdl_env)) l.pdl = true;
+-    var set: Set = .{ .fns = undefined };
++    var set: Set = .{ .fns = undefined, .hc_uncluster = cap == 110 and envOn(hc_uncluster_env) };
+     if (enabled()) blk: {
+         inline for (.{ q.Mode.mxfp8, q.Mode.bf16 }, 0..) |mode, mi| {
+             const sm = q.sharedBytes(mode, 48);
+@@ -61,13 +72,75 @@ pub fn apply(l: *q.Lane, d: *const Driver) void {
+         }
+         set.shared_mx = smx;
+     }
+-    if (set.has_bm48 or set.shared_mx != null) l.bm48 = set;
++    if (cap == 110 and envOn(fuse_half_env)) blk3: {
++        var fh: [2][2]Function = undefined;
++        inline for (.{ q.Mode.mxfp8, q.Mode.bf16 }, 0..) |mode, mi| {
++            const sm = q.halfShared(mode);
++            inline for (.{ false, true }, 0..) |wide, oi| {
++                const f = l.mod.function(fuseHalfSymbol(mode, wide)) catch break :blk3;
++                f.allowDynamicShared(sm) catch break :blk3;
++                fh[mi][oi] = f;
++            }
++        }
++        set.fuse_half = fh;
++    }
++    if (set.has_bm48 or set.shared_mx != null or set.fuse_half != null or set.hc_uncluster) l.bm48 = set;
+ }
+ 
+ pub fn hasBm48(s: ?Set) bool {
+     return if (s) |x| x.has_bm48 else false;
+ }
+ 
++pub fn hasFuseHalf(s: ?Set) bool {
++    return if (s) |x| x.fuse_half != null else false;
++}
++
++pub fn pickFuseHalf(s: Set, hm: usize, out: q.Out) Function {
++    return s.fuse_half.?[hm][@backingInt(out)];
++}
++
++pub fn hcUncluster(s: ?Set) bool {
++    return if (s) |x| x.hc_uncluster else false;
++}
++
++/// Unclustered split-K FP32 slice matmul writing `[sk, m, n]` directly into `part` (no cluster barriers, no reduce_kernel).
++/// Eliminates 8-CTA cluster wave quantization on 20-SM Thor for HC down (`fn_hc_reduce_act` sums the SK slices bit-identically).
++pub fn matmulF32Slices(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, part: u64) !u32 {
++    const sk = q.slices(w);
++    const hm = q.halfModeIndex(w.mode) orelse return error.UnsupportedQuantization;
++    const use48 = m > 32 and m <= 48 and hasBm48(l.bm48);
++    const bm: usize = if (use48) 48 else q.bucket(m);
++    const rows_t = (m + bm - 1) / bm;
++    const half = bm == 16 and rows_t * ((w.n + 63) / 64) * sk < l.half_below;
++    const cols: usize = if (half) 32 else 64;
++    const ti: usize = if (bm == 16) 0 else if (bm == 32) 1 else 2;
++    const mi: usize = if (w.mode == .mxfp8) 2 else 4;
++    const f = if (use48) pick(l.bm48.?, hm, .f32, false, false) else if (half) l.half[hm][1][0] else l.f32_fns[mi][ti * 2];
++    const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
++    var args: launch_.Args = .{};
++    args.add(x);
++    args.add(w.codes);
++    args.add(w.scales);
++    args.add(w.scale);
++    args.add(@as(u64, 0));
++    args.add(part);
++    args.add(@as(i32, @intCast(m)));
++    args.add(@as(i32, @intCast(w.n)));
++    args.add(@as(i32, @intCast(w.k)));
++    args.add(@as(i32, @intCast(sk)));
++    args.add(@as(i32, @intCast(w.npad)));
++    args.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
++    args.add(@as(i32, @intCast(band)));
++    try launch_.launch(f, .{
++        .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = sk },
++        .block = .{ .x = 128, .y = 1, .z = 1 },
++        .shared = if (half) q.halfShared(w.mode) else q.sharedBytes(w.mode, @intCast(bm)),
++        .cluster = null,
++        .pdl = l.pdl,
++    }, s, &args);
++    return sk;
++}
++
+ pub fn pick(set: Set, hm: usize, out: q.Out, cluster: bool, fs: bool) Function {
+     const ci: usize = if (fs) 2 else @intFromBool(cluster);
+     return set.fns[hm][@backingInt(out)][ci];
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index 383511276..5a141bad2 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -42,6 +42,7 @@ pub const qmmf = @import("qmmf.zig");
+ pub const qmmf_part_bytes = @import("qmmf_part_bytes.zig");
+ pub const qmmf_group = @import("qmmf_group.zig");
+ pub const qmmf_half = @import("qmmf_half.zig");
++pub const qmmf_bm48 = @import("qmmf_bm48.zig");
+ pub const fp8 = @import("fp8.zig");
+ pub const mxfp8 = @import("mxfp8.zig");
+ pub const exlr8 = @import("exlr8.zig");
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index dbccbb390..8072b9930 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -82,9 +82,16 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+     const down = hc_w.down.native orelse return error.UnexpectedTensor;
+     const up = hc_w.up.native orelse return error.UnexpectedTensor;
+     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
+-    try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
++    const cuda = @import("cuda");
++    const sk_down = cuda.qmmf.slices(down);
++    const uncluster = n <= 64 and sk_down > 1 and down.scale == 1.0 and (down.mode == .mxfp8 or down.mode == .bf16) and
++        sk_down * n * hc_w.n_down * 4 <= s.hc_part_bytes and cuda.qmmf_bm48.hcUncluster(pass.k.native_lane.bm48);
++    const red_sk: usize = if (uncluster) try cuda.qmmf_bm48.matmulF32Slices(pass.k.native_lane, pass.stream, norm, wide, n, down, s.hc_part) else blk: {
++        try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
++        break :blk 1;
++    };
+     const inj_ptr = if (hc_w.has_inj == 1) inj else act;
+-    try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
++    try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, red_sk, n, streams, low, hc_w.n_down, hc_w.has_inj);
+     try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16);
+     try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
+ }
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index dc59f46b7..915481a9f 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -1,5 +1,4 @@
+ //! Flash Next's MTP drafts on CUDA (Python qwen4_exp/cuda/mtp.py): the head, its draft chains and verify windows.
+-
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+@@ -10,7 +9,6 @@ const prompt = @import("cuda_prompt.zig");
+ const gdn = @import("cuda_gdn.zig");
+ const engine_widths = @import("cuda_widths.zig");
+ const mtp_bytes = @import("cuda_mtp_bytes.zig");
+-
+ const dims = wt.dims;
+ const streams = wt.streams;
+ const wide = wt.wide;
+@@ -26,7 +24,6 @@ const index_dim = wt.index_dim;
+ const ple_tail_n = wt.ple_tail_n;
+ const Q4 = wt.Q4;
+ const HcW = wt.HcW;
+-
+ pub const Sampling = lanes.sampling.Sampling;
+ pub const max_chain: usize = 15;
+ pub const default_depth: usize = 6;
+@@ -34,7 +31,6 @@ pub const default_depth_greedy: usize = 8;
+ pub fn firstEarly() bool {
+     return @import("sys").environment.read(bool, "TF_FLASHNEXT_FIRST_EARLY", true) catch true;
+ }
+-
+ /// The chain a stream drafts at most: `greedy` for greedy streams (no sampling or temperature 0), else `depth`.
+ pub fn depthFor(sm: ?Sampling, depth: usize, greedy: usize) usize {
+     return if (isSampled(sm)) depth else greedy;
+@@ -273,6 +269,7 @@ pub const Head = struct {
+     split: ?cuda.DeviceBuffer,
+     draw_batch: @import("cuda_draw_batch.zig").Batch,
+     topk_fn: cuda.Function, // fn_row_topk: a row's top_k candidates as drawRow ranks them (cuda_mtp_draw.zig)
++    topk_split: ?@import("cuda_mtp_draw.zig").TopkSplit = null,
+ 
+     pub fn init(
+         gpa: std.mem.Allocator,
+@@ -348,6 +345,8 @@ pub const Head = struct {
+         h.split = try cuda.DeviceBuffer.fromHost(driver, zeros);
+         errdefer h.split.?.free();
+         h.topk_fn = try h.module.function("fn_row_topk");
++        h.topk_split = try @import("cuda_mtp_draw.zig").TopkSplit.load(driver, h.module);
++        errdefer if (h.topk_split) |*ts| ts.deinit();
+         h.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, h.ids.len);
+         return h;
+     }
+@@ -359,6 +358,7 @@ pub const Head = struct {
+ 
+     pub fn deinit(h: *Head) void {
+         h.draw_batch.deinit(h.gpa);
++        if (h.topk_split) |*ts| ts.deinit();
+         if (h.split) |*b| b.free();
+         h.module.unload();
+         h.draft.free();
+@@ -410,6 +410,7 @@ pub const Head = struct {
+ 
+     /// Each of `rows` rows' `k` best of its first `v` values (fn_row_topk): bf16 bits to out_v, columns to out_c.
+     pub fn topk(h: *const Head, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, k: usize, out_v: u64, out_c: u64) !void {
++        if (h.topk_split) |ts| if (rows > 0 and rows <= round_rows and k > 0 and k <= 64) return ts.run(stream, scores, v, ld, rows, k, out_v, out_c);
+         var a: cuda.Args = .{};
+         a.add(scores);
+         a.add(cint(v));
+diff --git a/zig/src/families/flashnext/cuda_mtp_draw.zig b/zig/src/families/flashnext/cuda_mtp_draw.zig
+index 3912a9c87..96bf263e8 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draw.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draw.zig
+@@ -16,6 +16,51 @@ const full: Scores = .{ .vocab = vocab, .logical = vocab, .stride = vocab };
+ /// A sampled draw with top_k up to this reads candidates; a wider one (or top_k 0) downloads its whole row.
+ pub const topk_max: usize = 64;
+ 
++/// Multi-block exact top-K (20 blocks/row, zero histogram atomics): cc 11.0 default on, TF_THOR_TOPK_SPLIT=0 off.
++pub const TopkSplit = struct {
++    part_fn: cuda.Function,
++    merge_fn: cuda.Function,
++    buf: cuda.DeviceBuffer,
++
++    const parts: usize = 20;
++    const keys_bytes: usize = mtp.round_rows * parts * topk_max * 8;
++    const bad_bytes: usize = mtp.round_rows * parts * 4;
++
++    pub fn load(d: *const cuda.Driver, mod: cuda.Module) !?TopkSplit {
++        if (std.c.getenv("TF_THOR_TOPK_SPLIT")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return null;
++        if ((d.currentCapability() catch 0) != 110) return null;
++        const pf = mod.function("fn_row_topk_part") catch return null;
++        const mf = mod.function("fn_row_topk_merge") catch return null;
++        return .{ .part_fn = pf, .merge_fn = mf, .buf = try cuda.DeviceBuffer.alloc(d, keys_bytes + bad_bytes) };
++    }
++
++    pub fn deinit(t: *TopkSplit) void {
++        t.buf.free();
++    }
++
++    pub fn run(t: TopkSplit, st: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, k: usize, out_v: u64, out_c: u64) !void {
++        const pk = t.buf.ptr;
++        const pb = pk + keys_bytes;
++        var a: cuda.Args = .{};
++        a.add(scores);
++        a.add(@as(c_int, @intCast(v)));
++        a.add(@as(c_longlong, @intCast(ld)));
++        a.add(@as(c_int, @intCast(k)));
++        a.add(pk);
++        a.add(pb);
++        try cuda.launch.launch(t.part_fn, .{ .grid = .{ .x = @intCast(rows), .y = parts }, .block = .{ .x = 256 } }, st, &a);
++        var b: cuda.Args = .{};
++        b.add(scores);
++        b.add(@as(c_longlong, @intCast(ld)));
++        b.add(@as(c_int, @intCast(k)));
++        b.add(pk);
++        b.add(pb);
++        b.add(out_v);
++        b.add(out_c);
++        try cuda.launch.launch(t.merge_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, st, &b);
++    }
++};
++
+ /// On by default (the same draws); TF_FLASHNEXT_GPU_TOPK=0 downloads whole rows.
+ pub fn on() bool {
+     // the startup check refused every malformed value already, so a plain default stands here
+-- 
+2.53.0.windows.3
+

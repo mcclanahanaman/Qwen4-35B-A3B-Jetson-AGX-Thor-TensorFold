@@ -1,0 +1,47 @@
+[
+  {
+    "label": "mxfp8_mtp_disk",
+    "mode": "prose",
+    "c": 16,
+    "ok": "16/16",
+    "total_comp_tok": 4096,
+    "total_prompt_tok": 835,
+    "wall_s": 11.56,
+    "agg_wall_tps": 354.3,
+    "agg_decode_tps": 373.9,
+    "per_agent_tps": 24.5,
+    "p50_ttft_ms": 637.5,
+    "p95_ttft_ms": 1146.1,
+    "mean_tpr": 2.04
+  },
+  {
+    "label": "mxfp8_mtp_disk",
+    "mode": "prose",
+    "c": 20,
+    "ok": "20/20",
+    "total_comp_tok": 5120,
+    "total_prompt_tok": 1047,
+    "wall_s": 18.24,
+    "agg_wall_tps": 280.7,
+    "agg_decode_tps": 292.8,
+    "per_agent_tps": 15.1,
+    "p50_ttft_ms": 787.0,
+    "p95_ttft_ms": 1436.3,
+    "mean_tpr": 2.03
+  },
+  {
+    "label": "mxfp8_mtp_disk",
+    "mode": "prose",
+    "c": 24,
+    "ok": "24/24",
+    "total_comp_tok": 6144,
+    "total_prompt_tok": 1263,
+    "wall_s": 21.12,
+    "agg_wall_tps": 290.9,
+    "agg_decode_tps": 303.7,
+    "per_agent_tps": 13.0,
+    "p50_ttft_ms": 925.5,
+    "p95_ttft_ms": 1651.6,
+    "mean_tpr": 2.01
+  }
+]

@@ -1,0 +1,275 @@
+{
+  "hardware": {
+    "device": "NVIDIA Jetson AGX Thor (128 GB unified LPDDR5X, sm_110a, 20 SMs, 253.4 GB/s)",
+    "context": 262144,
+    "parallel": 5,
+    "kv_cache": "exact BF16 paged (512 tok/page, 25.44 KiB/tok)",
+    "prompt_cache_gib": 16
+  },
+  "checkpoints": {
+    "target": "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2"
+  },
+  "binary_sha256": "d8841f777cc30b5e6b7a3882ae07f4ea5ed3ac6e4682a551edc0e55ff940c1b5",
+  "commit": "575a1958b",
+  "arms": {
+    "a2_off_mtp": {
+      "decode": {
+        "C1": {
+          "agg_tps_med": 102.81,
+          "ttft_ms_med": 65.7,
+          "errors": 0
+        },
+        "P1": {
+          "agg_tps_med": 63.64,
+          "ttft_ms_med": 40.2,
+          "errors": 0
+        },
+        "C4": {
+          "agg_tps_med": 222.66,
+          "ttft_ms_med": 138.2,
+          "errors": 0
+        },
+        "P4": {
+          "agg_tps_med": 177.59,
+          "ttft_ms_med": 143.7,
+          "errors": 0
+        }
+      },
+      "prefill": {
+        "4096": {
+          "med_tok_s": 4391.7
+        },
+        "8192": {
+          "med_tok_s": 4561.4
+        },
+        "32768": {
+          "med_tok_s": 4503.4
+        }
+      },
+      "voice_cold_ttft_ms_med": 572.2,
+      "voice_warm": {
+        "warm_ttft_ms_med": 166.8,
+        "kv_hit_pct_med": 99.0,
+        "reasoning_tokens_total": 0,
+        "errors": 0
+      },
+      "toolcheck": {
+        "call": {
+          "ok": true,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "stream": {
+          "ok": true,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "result": {
+          "ok": true,
+          "detail": "quoted TAGGED-58213-KESTREL"
+        },
+        "required": {
+          "ok": true,
+          "http_status": 200,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "json_schema": {
+          "ok": true,
+          "http_status": 200,
+          "detail": "{\n  \"city\": \"Boston\",\n  \"temp_f\": 42\n}"
+        },
+        "passed": 5,
+        "total": 5
+      },
+      "vision_probe": null
+    },
+    "a3_off_dflash2": {
+      "decode": {
+        "C1": {
+          "agg_tps_med": 154.28,
+          "ttft_ms_med": 73.5,
+          "errors": 0
+        },
+        "P1": {
+          "agg_tps_med": 74.3,
+          "ttft_ms_med": 48.5,
+          "errors": 0
+        },
+        "C4": {
+          "agg_tps_med": 275.32,
+          "ttft_ms_med": 163.8,
+          "errors": 0
+        },
+        "P4": {
+          "agg_tps_med": 174.26,
+          "ttft_ms_med": 160.0,
+          "errors": 0
+        }
+      },
+      "prefill": {
+        "4096": {
+          "med_tok_s": 4302.6
+        },
+        "8192": {
+          "med_tok_s": 4492.9
+        },
+        "32768": {
+          "med_tok_s": 4472.9
+        }
+      },
+      "voice_cold_ttft_ms_med": 571.1,
+      "voice_warm": {
+        "warm_ttft_ms_med": 200.2,
+        "kv_hit_pct_med": 99.0,
+        "reasoning_tokens_total": 0,
+        "errors": 0
+      },
+      "toolcheck": {
+        "call": {
+          "ok": true,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "stream": {
+          "ok": true,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "result": {
+          "ok": true,
+          "detail": "quoted TAGGED-58213-KESTREL"
+        },
+        "required": {
+          "ok": true,
+          "http_status": 200,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "json_schema": {
+          "ok": true,
+          "http_status": 200,
+          "detail": "{\n  \"city\": \"Boston\",\n  \"temp_f\": 42\n}"
+        },
+        "passed": 5,
+        "total": 5
+      },
+      "vision_probe": null
+    },
+    "a4_on_dflash2": {
+      "decode": {
+        "C1": {
+          "agg_tps_med": 210.99,
+          "ttft_ms_med": 67.7,
+          "errors": 0
+        },
+        "P1": {
+          "agg_tps_med": 91.81,
+          "ttft_ms_med": 42.2,
+          "errors": 0
+        },
+        "C4": {
+          "agg_tps_med": 313.03,
+          "ttft_ms_med": 144.2,
+          "errors": 0
+        },
+        "P4": {
+          "agg_tps_med": 200.68,
+          "ttft_ms_med": 142.7,
+          "errors": 0
+        }
+      },
+      "prefill": {
+        "4096": {
+          "med_tok_s": 4390.1
+        },
+        "8192": {
+          "med_tok_s": 4550.1
+        },
+        "32768": {
+          "med_tok_s": 4523.3
+        }
+      },
+      "voice_cold_ttft_ms_med": 546.6,
+      "voice_warm": {
+        "warm_ttft_ms_med": 147.9,
+        "kv_hit_pct_med": 99.0,
+        "reasoning_tokens_total": 0,
+        "errors": 0
+      },
+      "toolcheck": {
+        "call": {
+          "ok": true,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "stream": {
+          "ok": true,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "result": {
+          "ok": true,
+          "detail": "quoted TAGGED-58213-KESTREL"
+        },
+        "required": {
+          "ok": true,
+          "http_status": 200,
+          "detail": "add_tags(doc_id=42, tags=['urgent', 'finance', 'q3'])"
+        },
+        "json_schema": {
+          "ok": true,
+          "http_status": 200,
+          "detail": "{\n  \"city\": \"Boston\",\n  \"temp_f\": 42\n}"
+        },
+        "passed": 5,
+        "total": 5
+      },
+      "vision_probe": {
+        "ok": true,
+        "content": "red",
+        "reasoning_tokens": 0,
+        "ttft_ms": 204.2,
+        "prompt_tokens": 101,
+        "error": null
+      }
+    },
+    "a5_on_mtp": {
+      "decode": {
+        "C1": {
+          "agg_tps_med": 147.99,
+          "ttft_ms_med": 63.0,
+          "errors": 0
+        },
+        "P1": {
+          "agg_tps_med": 87.46,
+          "ttft_ms_med": 35.0,
+          "errors": 0
+        },
+        "C4": {
+          "agg_tps_med": 274.28,
+          "ttft_ms_med": 120.5,
+          "errors": 0
+        },
+        "P4": {
+          "agg_tps_med": 210.83,
+          "ttft_ms_med": 130.6,
+          "errors": 0
+        }
+      },
+      "prefill": {
+        "4096": {
+          "med_tok_s": 4493.4
+        },
+        "8192": {
+          "med_tok_s": 4616.4
+        },
+        "32768": {
+          "med_tok_s": 4537.3
+        }
+      },
+      "voice_cold_ttft_ms_med": 546.8,
+      "voice_warm": {
+        "warm_ttft_ms_med": 136.3,
+        "kv_hit_pct_med": 99.0,
+        "reasoning_tokens_total": 0,
+        "errors": 0
+      },
+      "toolcheck": null,
+      "vision_probe": null
+    }
+  }
+}

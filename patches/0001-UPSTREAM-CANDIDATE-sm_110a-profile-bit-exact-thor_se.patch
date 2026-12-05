@@ -1,0 +1,823 @@
+From 23b4d57272b9d3e9426ef2f557ded1d46f17e96c Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 00:35:40 -0500
+Subject: [PATCH 01/17] UPSTREAM-CANDIDATE: sm_110a profile, bit-exact
+ thor_select, touch, async PLE hints, 16k vision and video
+
+---
+ zig/build/cuda_kernels.zig                    |   9 +-
+ zig/kernels/cuda/thor_select.cu               | 218 ++++++++++++++++++
+ zig/src/core/contract/limits.zig              |   2 +
+ zig/src/core/contract/registry.zig            |   1 +
+ zig/src/core/contract/registry_joins.zig      |   1 +
+ zig/src/core/contract/registry_target.zig     |   3 +-
+ zig/src/core/contract/thor_records.zig        |  33 +++
+ zig/src/cuda/kernels.zig                      |   1 +
+ zig/src/families/flashnext/cuda_batch.zig     |   2 +-
+ .../families/flashnext/cuda_batch_kernels.zig |   7 +
+ zig/src/families/flashnext/cuda_images.zig    |  13 +-
+ zig/src/families/flashnext/cuda_lanes.zig     |   3 +-
+ .../families/flashnext/cuda_lanes_load.zig    |   3 +-
+ zig/src/families/flashnext/cuda_launch.zig    |   2 +
+ zig/src/families/flashnext/cuda_ple.zig       |   1 +
+ zig/src/families/flashnext/cuda_ple_ahead.zig |  33 ++-
+ .../families/flashnext/cuda_thor_select.zig   |  75 ++++++
+ .../families/flashnext/cuda_thor_touch.zig    |  30 +++
+ zig/src/native/cuda_vision_offer.zig          |   2 +-
+ zig/src/vision/qwen_cuda_media.zig            |  30 ++-
+ zig/tests/cuda/contract_limits.zig            |   1 +
+ 21 files changed, 454 insertions(+), 16 deletions(-)
+ create mode 100644 zig/kernels/cuda/thor_select.cu
+ create mode 100644 zig/src/core/contract/thor_records.zig
+ create mode 100644 zig/src/families/flashnext/cuda_thor_select.zig
+ create mode 100644 zig/src/families/flashnext/cuda_thor_touch.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index dd3ab1b3b..c64c69f42 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -30,10 +30,10 @@ pub const Target = struct {
+ /// One SASS profile: an SM number, plain or arch-specific (`sm_<n>a`).
+ pub const Profile = struct { number: u32, arch_specific: bool };
+ 
+-/// The one profile `k`'s image holds for `sm` (`sm_<n>a` for arch-specific kernels from 120), null below `min_sm`.
++/// The one profile `k`'s image holds for `sm` (`sm_<n>a` for arch-specific kernels from 100), null below `min_sm`.
+ pub fn profile(k: Kernel, sm: Target) ?Profile {
+     if (sm.number < k.min_sm) return null;
+-    const added = k.arch_specific and sm.number >= 120 and sm.suffix.len == 0;
++    const added = k.arch_specific and sm.number >= 100 and sm.suffix.len == 0;
+     return .{ .number = sm.number, .arch_specific = added or std.mem.eql(u8, sm.suffix, "a") };
+ }
+ 
+@@ -122,6 +122,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "nemotron_latent", .flags = glue }, // ours: a latent MoE's wide picks, share sums and shared add
+     .{ .name = "ck_lane", .flags = &.{"-O3"} }, // nvfp4/lane4.cu's A8: FP8 rows times FP8 weights (checkpoint math)
+     .{ .name = "ck_experts", .flags = &.{"-O3"}, .arch_specific = true }, // ours: NVFP4 x NVFP4 experts (sm_121a)
++    .{ .name = "thor_select", .flags = &.{"-O3"}, .min_sm = 110 }, // ours: prompt QSA block selection radix select (bit-exact)
+     .{ .name = "norms", .flags = &.{"-O3"} }, // ours: RMS norm rows for every family (cuda/norms.zig)
+     .{ .name = "embed_rows", .flags = &.{"-O3"} }, // ours: MLX affine and bf16 token rows (cuda/embed_rows.zig)
+     .{ .name = "lfm2", .flags = glue }, // ours: LFM2's short convolution, QK norm and rotary, gates and label rows
+@@ -261,12 +262,14 @@ test "nativeFp: off or a unit without the path keeps the kernel; on adds the def
+     try std.testing.expectEqual(Profile{ .number = 86, .arch_specific = false }, profile(on, Target.parse("86")).?);
+ }
+ 
+-test "profile: arch-specific kernels take sm_<n>a from sm_120 on, others plain, none below min_sm" {
++test "profile: arch-specific kernels take sm_<n>a from sm_100 on, others plain, none below min_sm" {
+     const ck: Kernel = .{ .name = "ck", .flags = &.{}, .arch_specific = true };
+     const plain: Kernel = .{ .name = "p", .flags = &.{}, .min_sm = 80 };
++    try std.testing.expectEqual(Profile{ .number = 110, .arch_specific = true }, profile(ck, Target.parse("110")).?);
+     try std.testing.expectEqual(Profile{ .number = 120, .arch_specific = true }, profile(ck, Target.parse("120")).?);
+     try std.testing.expectEqual(Profile{ .number = 121, .arch_specific = true }, profile(ck, Target.parse("121")).?);
+     try std.testing.expectEqual(Profile{ .number = 86, .arch_specific = false }, profile(ck, Target.parse("86")).?);
++    try std.testing.expectEqual(Profile{ .number = 110, .arch_specific = false }, profile(plain, Target.parse("110")).?);
+     try std.testing.expectEqual(Profile{ .number = 120, .arch_specific = false }, profile(plain, Target.parse("120")).?);
+     try std.testing.expectEqual(@as(?Profile, null), profile(plain, Target.parse("75")));
+ }
+diff --git a/zig/kernels/cuda/thor_select.cu b/zig/kernels/cuda/thor_select.cu
+new file mode 100644
+index 000000000..1803b287f
+--- /dev/null
++++ b/zig/kernels/cuda/thor_select.cu
+@@ -0,0 +1,218 @@
++// Thor (sm_110) QSA block selection for prompt rows: fn_qsa_select's lists (attention._select's), bit for bit, as a
++// radix select with the row's keys in registers (the Thor Python recipe's thor_select.cu, THOR-K4-QSA-SEL, ported).
++//
++// A sparse row lists its TOP highest-scoring complete RATIO-key blocks in block order (score ties to lower block ids),
++// then its unfinished tail. The cut is the TOP-th largest of the row's order-preserving 32-bit keys: fn_qsa_select finds
++// it in four 8-bit passes over the scores in memory; here three digit steps (11, 11 and 10 bits) count the digits of
++// the keys that share the cut's bits found so far in a shared-memory histogram, the row's keys held in registers (KPT a
++// thread), and keep the digit where the count from the top reaches the cut's rank. Every block above the cut and the
++// first `need` blocks equal to it are then placed in block order by warp ballots and a sum over the CTA's warps. A row
++// wider than THREADS x KPT blocks is read again (L2), a tile of that width at a time, for each step. One CTA a row; the
++// launch picks (THREADS, KPT) from the widest row's block count (cuda_thor_select.zig), which changes no list.
++
++#include <stdint.h>
++
++namespace thor_sel {
++
++constexpr unsigned FULL = 0xffffffffu;
++constexpr int B0 = 11;  // the first digit's bits
++
++// fn_qsa_key: float order as unsigned order (negatives flipped, the sign bit set on the rest)
++__device__ __forceinline__ uint32_t key_of(float v) {
++    const uint32_t b = __float_as_uint(v);
++    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
++}
++
++// step P's digit: bits [SHIFT, SHIFT + BITS) of the key; B0 bits first, then the other 32 - B0 in two digits
++template <int P> struct Digit {
++    static constexpr int B1 = (33 - B0) / 2, B2 = 32 - B0 - B1;
++    static constexpr int BITS = P == 0 ? B0 : P == 1 ? B1 : B2;
++    static constexpr int SHIFT = P == 0 ? 32 - B0 : P == 1 ? B2 : 0;
++};
++
++// a warp's 32 x KPT blocks of a tile: lane l's key i is block base + 32 i + l (coalesced loads)
++template <int KPT>
++__device__ __forceinline__ void load_tile(uint32_t (&key)[KPT], const float* __restrict__ row, int base, int complete,
++                                          int lane) {
++#pragma unroll
++    for (int i = 0; i < KPT; ++i) {
++        const int b = base + 32 * i + lane;
++        key[i] = b < complete ? key_of(__ldg(row + b)) : 0u;
++    }
++}
++
++// step P's histogram: the digits of the keys whose higher bits equal the cut's so far (every key at step 0)
++template <int P, int KPT>
++__device__ __forceinline__ void count(int* hist, const uint32_t (&key)[KPT], uint32_t prefix, int base, int complete,
++                                      int lane) {
++    using D = Digit<P>;
++    constexpr int SH = D::SHIFT, MASK = (1 << D::BITS) - 1, HI = SH + D::BITS;
++#pragma unroll
++    for (int i = 0; i < KPT; ++i) {
++        bool in = base + 32 * i + lane < complete;
++        if constexpr (P > 0) in = in && (key[i] >> HI) == (prefix >> HI);
++        if (in) atomicAdd(&hist[(key[i] >> SH) & MASK], 1);
++    }
++}
++
++// the cut's digit at this step: the largest d with at least `need` counted keys of digit >= d; found = {d, the cut's
++// rank among the keys of digit d}. Thread t sums bins t * BPT .. t * BPT + BPT - 1; a suffix sum over the threads.
++template <int THREADS, int BINS>
++__device__ __forceinline__ void find(const int* hist, int* wsum, int* found, int need, int w, int lane) {
++    constexpr int NW = THREADS / 32, BPT = BINS >= THREADS ? BINS / THREADS : 1;
++    const int t = threadIdx.x;
++    const bool has = t * BPT < BINS;
++    int s = 0;
++    if (has) {
++#pragma unroll
++        for (int j = 0; j < BPT; ++j) s += hist[t * BPT + j];
++    }
++    int x = s;  // inclusive suffix sum within the warp
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const int y = __shfl_down_sync(FULL, x, o);
++        if (lane + o < 32) x += y;
++    }
++    if (lane == 0) wsum[w] = x;
++    __syncthreads();
++    int after = 0;
++    for (int v = w + 1; v < NW; ++v) after += wsum[v];
++    const int incl = x + after, excl = incl - s;
++    if (has && excl < need && need <= incl) {  // exactly one thread: the counts from the top cross need here
++        int run = excl;
++        for (int j = BPT - 1; j >= 0; --j) {
++            const int c = hist[t * BPT + j];
++            if (run + c >= need) {
++                found[0] = t * BPT + j;
++                found[1] = need - run;
++                break;
++            }
++            run += c;
++        }
++    }
++    __syncthreads();
++}
++
++template <int P, int THREADS, int KPT>
++__device__ __forceinline__ void step(int* hist, int* wsum, int* found, uint32_t (&key)[KPT], const float* row,
++                                     int complete, int tiles, uint32_t& prefix, int& need, int w, int lane) {
++    constexpr int TILE = THREADS * KPT, BINS = 1 << Digit<P>::BITS;
++    for (int i = threadIdx.x; i < BINS; i += THREADS) hist[i] = 0;
++    __syncthreads();
++    for (int t = 0; t < tiles; ++t) {
++        const int base = t * TILE + w * 32 * KPT;
++        if (tiles > 1) load_tile<KPT>(key, row, base, complete, lane);
++        count<P, KPT>(hist, key, prefix, base, complete, lane);
++    }
++    __syncthreads();
++    find<THREADS, BINS>(hist, wsum, found, need, w, lane);
++    prefix |= uint32_t(found[0]) << Digit<P>::SHIFT;
++    need = found[1];
++}
++
++// fn_qsa_select's arguments and outputs: scores sc [rows][nb], ids [rows][idw], nkr / spr [rows]
++template <int THREADS, int KPT>
++__device__ __forceinline__ void select_row(const float* __restrict__ sc, const int* __restrict__ pos0,
++                                           int* __restrict__ ids, int* __restrict__ nkr, int* __restrict__ spr, int nb,
++                                           int idw, int top, int ratio) {
++    constexpr int NW = THREADS / 32, SEG = 32 * KPT, TILE = THREADS * KPT;
++    static_assert(THREADS % 32 == 0, "whole warps");
++    __shared__ int hist[1 << B0];
++    __shared__ int wsum[NW], wa[NW], we[NW];
++    __shared__ int found[2];
++    const int r = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
++    const int end = __ldg(pos0) + r + 1;
++    const int complete = end / ratio;
++    if (complete <= top) {  // a dense row: only its length (the whole CTA leaves)
++        if (threadIdx.x == 0) {
++            nkr[r] = end;
++            spr[r] = 0;
++        }
++        return;
++    }
++    const float* row = sc + static_cast<long long>(r) * nb;
++    int* out = ids + static_cast<long long>(r) * idw;
++    const int tiles = (complete + TILE - 1) / TILE;
++    uint32_t key[KPT];
++    if (tiles == 1) load_tile<KPT>(key, row, w * SEG, complete, lane);
++    uint32_t prefix = 0;  // the cut's bits found so far
++    int need = top;       // the cut's rank among the keys that share them
++    step<0, THREADS, KPT>(hist, wsum, found, key, row, complete, tiles, prefix, need, w, lane);
++    step<1, THREADS, KPT>(hist, wsum, found, key, row, complete, tiles, prefix, need, w, lane);
++    step<2, THREADS, KPT>(hist, wsum, found, key, row, complete, tiles, prefix, need, w, lane);
++    const uint32_t cut = prefix;   // need: how many keys equal to the cut are taken (lowest blocks first)
++    int eq_carry = 0, placed = 0;  // equal keys seen and blocks placed in earlier tiles
++    for (int t = 0; t < tiles && placed < top; ++t) {
++        const int base = t * TILE + w * SEG;
++        if (tiles > 1) load_tile<KPT>(key, row, base, complete, lane);
++        int na = 0, ne = 0;
++#pragma unroll
++        for (int i = 0; i < KPT; ++i) {
++            const bool ok = base + 32 * i + lane < complete;
++            na += __popc(__ballot_sync(FULL, ok && key[i] > cut));
++            ne += __popc(__ballot_sync(FULL, ok && key[i] == cut));
++        }
++        if (lane == 0) {
++            wa[w] = na;
++            we[w] = ne;
++        }
++        __syncthreads();
++        int eq_tile = 0, chosen_tile = 0, eq_before = 0, at = 0, mine = 0;
++        for (int v = 0; v < NW; ++v) {  // warps in block order: equal keys, then chosen blocks before
++            const int e = we[v];
++            const int c = wa[v] + min(max(need - (eq_carry + eq_tile), 0), e);
++            if (v == w) {
++                eq_before = eq_carry + eq_tile;
++                at = placed + chosen_tile;
++                mine = c;
++            }
++            eq_tile += e;
++            chosen_tile += c;
++        }
++        __syncthreads();  // wa, we read by every warp before the next tile writes them
++        if (mine > 0) {
++            int eq_seen = eq_before;
++#pragma unroll
++            for (int i = 0; i < KPT; ++i) {
++                const int b = base + 32 * i + lane;
++                const bool ok = b < complete;
++                const bool above = ok && key[i] > cut, equal = ok && key[i] == cut;
++                const unsigned em = __ballot_sync(FULL, equal);
++                const int rank = eq_seen + __popc(em & ((2u << lane) - 1u));  // 1-based, block order
++                const bool chosen = above || (equal && rank <= need);
++                const unsigned cm = __ballot_sync(FULL, chosen);
++                if (chosen) {
++                    const int p = at + __popc(cm & ((1u << lane) - 1u));
++                    for (int k = 0; k < ratio; ++k) out[p * ratio + k] = b * ratio + k;
++                }
++                eq_seen += __popc(em);
++                at += __popc(cm);
++            }
++        }
++        eq_carry += eq_tile;
++        placed += chosen_tile;
++    }
++    const int tail = end - ratio * complete;  // the unfinished block's keys
++    if (threadIdx.x < tail) out[top * ratio + threadIdx.x] = ratio * complete + threadIdx.x;
++    if (threadIdx.x == 0) {
++        nkr[r] = top * ratio + tail;
++        spr[r] = 1;
++    }
++}
++
++}  // namespace thor_sel
++
++// One entry a (threads, keys a thread) config; grid = rows, block = THREADS. Configs by the widest row's blocks:
++// <= 1,024 (128, 8), <= 2,048 (128, 16), <= 4,096 (256, 16), <= 8,192 (256, 32), <= 16,384 (512, 32), else (512, 64).
++#define TF_THOR_SELECT(T, K)                                                                                           \
++    extern "C" __global__ void __launch_bounds__(T)                                                                    \
++        tf_thor_select_##T##_##K(const float* __restrict__ sc, const int* __restrict__ pos0, int* __restrict__ ids,   \
++                                 int* __restrict__ nkr, int* __restrict__ spr, int nb, int idw, int top, int ratio) {  \
++        thor_sel::select_row<T, K>(sc, pos0, ids, nkr, spr, nb, idw, top, ratio);                                     \
++    }
++TF_THOR_SELECT(128, 8)
++TF_THOR_SELECT(128, 16)
++TF_THOR_SELECT(256, 16)
++TF_THOR_SELECT(256, 32)
++TF_THOR_SELECT(512, 32)
++TF_THOR_SELECT(512, 64)
+diff --git a/zig/src/core/contract/limits.zig b/zig/src/core/contract/limits.zig
+index 6d46b3745..0f20dd691 100644
+--- a/zig/src/core/contract/limits.zig
++++ b/zig/src/core/contract/limits.zig
+@@ -64,6 +64,8 @@ pub const CudaLaunch = struct {
+     cluster: u32 = 1,
+     opt_in: bool = false,
+     min_sm: u32 = 0,
++    /// When nonzero, launched only on this compute capability (e.g. 110 for AGX Thor kernels).
++    only_sm: u32 = 0,
+ };
+ 
+ /// What the compiler made of one kernel for one SM (registers, static shared bytes, __launch_bounds__ threads).
+diff --git a/zig/src/core/contract/registry.zig b/zig/src/core/contract/registry.zig
+index 9e55781bd..2686c59b9 100644
+--- a/zig/src/core/contract/registry.zig
++++ b/zig/src/core/contract/registry.zig
+@@ -491,6 +491,7 @@ test {
+     _ = @import("registry_pending_test.zig");
+     _ = @import("flashnext_pages_pending.zig");
+     _ = @import("flashnext_attn_lanes_pending.zig");
++    _ = @import("thor_records.zig");
+ }
+ test "unmeasured CUDA records cannot pass a compiled resource check" {
+     for (cuda_pending) |r| {
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index 1130c98bb..3d6da290a 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -13,6 +13,7 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
+     @import("act_situ_records.zig").cuda ++
+     @import("row_cuda_records.zig").cuda ++
+     @import("flashnext_tile_records.zig").cuda ++
++    @import("thor_records.zig").cuda ++
+     @import("window_rows_records.zig").cuda ++
+     @import("modelopt_lane_records.zig").cuda ++
+     @import("nvfp4_fact_records.zig").cuda ++
+diff --git a/zig/src/core/contract/registry_target.zig b/zig/src/core/contract/registry_target.zig
+index fbdf9f284..d775cce35 100644
+--- a/zig/src/core/contract/registry_target.zig
++++ b/zig/src/core/contract/registry_target.zig
+@@ -1,7 +1,8 @@
+ //! Per-target admission for optional CUDA variants.
+ const limits = @import("limits.zig");
+-pub const TargetDecision = enum { applicable, below_minimum, optional_shared_limit };
++pub const TargetDecision = enum { applicable, below_minimum, not_launched, optional_shared_limit };
+ pub fn targetDecision(r: anytype, t: limits.Sm, u: limits.Usage) TargetDecision {
++    if (r.launch.only_sm != 0 and t.sm != r.launch.only_sm) return .not_launched;
+     if (t.sm < r.launch.min_sm) return .below_minimum;
+     if (r.optional_shared and !@import("gpu_memory").fits(u.static, r.launch.dynamic, t.smem_optin)) return .optional_shared_limit;
+     return .applicable;
+diff --git a/zig/src/core/contract/thor_records.zig b/zig/src/core/contract/thor_records.zig
+new file mode 100644
+index 000000000..4cd65a4a0
+--- /dev/null
++++ b/zig/src/core/contract/thor_records.zig
+@@ -0,0 +1,33 @@
++//! AGX Thor (sm_110) kernel launches: launched on compute capability 11.0 alone (only_sm = 110).
++//! On sm_80/86/89/120/121 they are not launched (N/A); on sm_110 limits are checked against the compiled cubins.
++const std = @import("std");
++const limits = @import("limits.zig");
++const registry = @import("registry.zig");
++const CudaRecord = registry.CudaRecord;
++
++/// A prompt QSA selection config (cuda_thor_select.zig): threads, no dynamic shared bytes.
++fn sel(comptime symbol: []const u8, threads: u32) CudaRecord {
++    return .{
++        .launch = .{ .name = "thor_select " ++ symbol, .symbol = symbol, .image = "thor_select", .threads = threads, .only_sm = 110 },
++        .usage = registry.none,
++    };
++}
++
++pub const cuda = [_]CudaRecord{
++    sel("tf_thor_select_128_8", 128),
++    sel("tf_thor_select_128_16", 128),
++    sel("tf_thor_select_256_16", 256),
++    sel("tf_thor_select_256_32", 256),
++    sel("tf_thor_select_512_32", 512),
++    sel("tf_thor_select_512_64", 512),
++};
++
++test "Thor launches count on sm_110 alone and are not launched on release SMs" {
++    for (cuda) |r| {
++        for (limits.sms, r.usage) |t, u| {
++            try std.testing.expectEqual(registry.TargetDecision.not_launched, registry.targetDecision(r, t, u));
++        }
++        try std.testing.expectEqual(registry.TargetDecision.applicable, registry.targetDecision(r, limits.thor, .{ .regs = 64, .static = 8248, .bound = r.launch.threads }));
++    }
++    try std.testing.expectEqual(@as(usize, 0), try registry.checkCuda(std.testing.allocator, &cuda, true));
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 656ad3a50..3f359609a 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -170,6 +170,7 @@ pub const nemotron_keyed: []const u8 = if (available) &Blob("fatbin_nemotron_key
+ pub const nemotron_latent: []const u8 = if (available) &Blob("fatbin_nemotron_latent").bytes else &.{};
+ pub const ck_lane: []const u8 = if (available) &Blob("fatbin_ck_lane").bytes else &.{};
+ pub const ck_experts: []const u8 = if (available) &Blob("fatbin_ck_experts").bytes else &.{};
++pub const thor_select: []const u8 = if (available) &Blob("fatbin_thor_select").bytes else &.{};
+ pub const norms: []const u8 = if (available) &Blob("fatbin_norms").bytes else &.{};
+ pub const embed_rows: []const u8 = if (available) &Blob("fatbin_embed_rows").bytes else &.{};
+ pub const tree_round: []const u8 = if (available) &Blob("fatbin_tree_round").bytes else &.{};
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 761f50acb..1e4469538 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -424,7 +424,7 @@ pub fn Pass(comptime Tri: type) type {
+                     a.add(cint(idw));
+                     a.add(cint(top));
+                     a.add(cint(ratio));
+-                    try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
++                    if (self.k.thor_select != null and n >= @import("cuda_thor_select.zig").min_rows) try self.k.thor_select.?.run(self.stream, &a, m, @min(nb, ends / ratio)) else try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
+                     if (!fused) {
+                         const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                         try self.tri.attnChunks(at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index b0dbe50c6..93fc84c61 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -8,6 +8,7 @@ const qmm_smem = state.qmm_smem;
+ const chain_tpr_smem = state.chain_tpr_smem;
+ const gdn_fused_smem = state.gdn_fused_smem;
+ const Heads = @import("cuda_heads.zig").Heads;
++const thor_select = @import("cuda_thor_select.zig");
+ 
+ /// The DeltaNet kernels of one head geometry: the full heads', or their `_h8` twins' (8 key and 24 value heads).
+ pub const Gdn = struct {
+@@ -108,6 +109,8 @@ pub const Kernels = struct {
+     /// Each sparse row's top blocks (attention._select / _select_tiles), native.
+     select: cuda.Function,
+     select_lanes: cuda.Function,
++    /// AGX Thor (default on cc 11.0; TF_THOR_SELECT=0 keeps fn_qsa_select): bit-exact radix select.
++    thor_select: ?thor_select.ThorSelect = null,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -118,6 +121,7 @@ pub const Kernels = struct {
+         k.tfq3 = null;
+         k.tfq5 = null;
+         k.expert_tile = null;
++        k.thor_select = null;
+         k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
+         errdefer k.qmm.unload();
+         k.experts = try cuda.Module.load(d, cuda.kernels.experts);
+@@ -159,6 +163,8 @@ pub const Kernels = struct {
+         k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");
+         k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift");
+         k.late_roll = try k.batch.function("fn_late_roll");
++        k.thor_select = try thor_select.ThorSelect.load(d);
++        if (k.thor_select != null) std.log.info("prompt QSA selection: thor radix select from {d} rows (cc 11.0 default; {s}=0 keeps fn_qsa_select)", .{ thor_select.min_rows, thor_select.env });
+         return k;
+     }
+ 
+@@ -196,6 +202,7 @@ pub const Kernels = struct {
+     }
+ 
+     pub fn deinit(k: *Kernels) void {
++        if (k.thor_select) |*t| t.unload();
+         if (k.tfq5) |*t| t.unload();
+         if (k.tfq3) |*t| t.unload();
+         if (k.expert_tile) |*tile| tile.unload();
+diff --git a/zig/src/families/flashnext/cuda_images.zig b/zig/src/families/flashnext/cuda_images.zig
+index 4297746bc..f957e5c7e 100644
+--- a/zig/src/families/flashnext/cuda_images.zig
++++ b/zig/src/families/flashnext/cuda_images.zig
+@@ -8,6 +8,10 @@ const media = @import("cuda_media.zig");
+ pub const Limits = shared.media.Limits;
+ pub const Vision = struct {
+     pub const template_wraps = true;
++    /// the core Qwen-VL video prep (frame sampling and pairing), shared with the Metal host
++    pub const video = core.qwen_vl.video;
++    /// Qwen's video groups put the timestamp before the group's rows
++    pub const video_time_first = true;
+     a: std.mem.Allocator,
+     io: std.Io,
+     tower: ?*shared.Tower,
+@@ -17,6 +21,7 @@ pub const Vision = struct {
+     limits: Limits,
+     marks: struct { open: u32, image: u32, close: u32 },
+     mark_ids: [3]u32,
++    video_ids: ?[3]u32, // vision_start, video_pad, vision_end: null when the checkpoint reads no video
+     prep: cuda.Function,
+     pool: cuda.Function,
+     /// prep and pool through a stream's page table (TF_FLASHNEXT_KV_PAGES).
+@@ -45,7 +50,7 @@ pub const Vision = struct {
+         var module: ?cuda.Module = if (t == null) try cuda.Module.load(d, cuda.kernels.qwen_vision) else null;
+         errdefer if (module) |*m| m.unload();
+         const splice = try (if (t) |x| &x.mod else &module.?).function("tf_qv_splice");
+-        self.* = .{ .a = a, .io = io, .tower = t, .processor = settings.processor, .module = module, .limits = limits, .marks = .{ .open = c.vision_start, .image = c.image_token, .close = c.vision_end }, .mark_ids = .{ c.vision_start, c.image_token, c.vision_end }, .prep = prep, .pool = pool, .prep_paged = prep_paged, .pool_paged = pool_paged, .encoder = .{ .ctx = self, .config = c, .driver = d, .stream = s, .splice = splice, .encode = encode } };
++        self.* = .{ .a = a, .io = io, .tower = t, .processor = settings.processor, .module = module, .limits = limits, .marks = .{ .open = c.vision_start, .image = c.image_token, .close = c.vision_end }, .mark_ids = .{ c.vision_start, c.image_token, c.vision_end }, .video_ids = if (c.video_token) |vt| [3]u32{ c.vision_start, vt, c.vision_end } else null, .prep = prep, .pool = pool, .prep_paged = prep_paged, .pool_paged = pool_paged, .encoder = .{ .ctx = self, .config = c, .driver = d, .stream = s, .splice = splice, .encode = encode } };
+         return self;
+     }
+     fn encode(ptr: *anyopaque, pixels: []const f32, grids: []const shared.Grid, out: u64) anyerror!void {
+@@ -69,6 +74,10 @@ pub const Vision = struct {
+         const p = try settings.prepare(v.io, a, bytes, max_tokens);
+         return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+     }
++    /// Info.vision's video prepare: the decoded frames to the tower's pairs, on the HTTP thread.
++    pub fn prepareVideo(v: *Vision, a: std.mem.Allocator, s: video.Source, max_tokens: u32, max_frames: u32) anyerror!video.Prepared {
++        return video.prepare(a, s, v.processor, max_tokens, max_frames);
++    }
+     pub fn state(v: *Vision, ids: []const u32, images: []const @import("lanes").stream.Image, from: usize) !media.State {
+         return .{ .image = try shared.media.Media.init(v.a, v.encoder, ids, images, v.limits, from), .prep = v.prep, .pool = v.pool, .prep_paged = v.prep_paged, .pool_paged = v.pool_paged };
+     }
+@@ -82,6 +91,8 @@ pub const Vision = struct {
+             error.BadImageGrid, error.BadImagePatches, error.BadImagePlaceholders => "image rows do not match the prompt placeholders",
+             error.NoVisionTower => @import("engine_api").visionWords("this Flash Next checkpoint", error.VisionWithoutTower),
+             error.BadVisionWidth, error.UnsupportedQwenVision => "unsupported Flash Next Qwen-VL tower configuration",
++            error.VideoTooShort, error.VideoTooLarge, error.BadVideo => "the video could not be sampled into the tower's grid: too short, too large or unreadable",
++            error.VideoLibraryUnavailable => "video input needs libtfvideo.so (FFmpeg 9.0.2) reachable on the loader path",
+             else => core.qwen_vl.geometry.problem(err),
+         };
+     }
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index f5efdbb9c..61f41763e 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -334,7 +334,8 @@ pub fn Namespace(comptime Tri: type) type {
+                 defer snaps.dropPrepared(self, l);
+                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
+                 const last = cut.stop == ids.len;
+-                self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
++                var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
++                defer ahead.join();
+                 if (l.draft) |*d| {
+                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                 } else if (self.ranks) |r| {
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 6fe1da8e5..0028490d4 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -87,7 +87,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     }
+     errdefer if (own.vision) |v| v.deinit();
+     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
+-    _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
++    const pass_s = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
++    try @import("cuda_thor_touch.zig").touch(driver, own.stream, pass_s.bufs.items, pass_s.inv);
+     // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
+     if (o.drafts and (o.tp == 1 or o.rank == 0)) {
+         own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index 46bd3b2b1..2232b383f 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -491,6 +491,8 @@ test {
+     _ = @import("cuda_head.zig");
+     _ = @import("cuda_heads.zig");
+     _ = @import("cuda_batch_kernels.zig");
++    _ = @import("cuda_thor_select.zig");
++    _ = @import("cuda_thor_touch.zig");
+     _ = @import("cuda_mtp_draft.zig");
+     _ = fn_back;
+     _ = pocket;
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 2be423e96..317e29e1d 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -517,6 +517,7 @@ pub const Ngram = struct {
+     };
+ 
+     pub const warmAhead = @import("cuda_ple_ahead.zig").warm;
++    pub const warmAsync = @import("cuda_ple_ahead.zig").warmAsync;
+ 
+     /// `embedding` for each token after `history` (moved past the chunk) into out and xs, read by up to 128 threads.
+     pub fn rows(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: []f32) !void {
+diff --git a/zig/src/families/flashnext/cuda_ple_ahead.zig b/zig/src/families/flashnext/cuda_ple_ahead.zig
+index 9024b2631..ebd9d63d2 100644
+--- a/zig/src/families/flashnext/cuda_ple_ahead.zig
++++ b/zig/src/families/flashnext/cuda_ple_ahead.zig
+@@ -1,4 +1,5 @@
+-//! Future token hashes issue bounded file hints synchronously; no detached worker borrows a prompt or shard.
++//! Future token hashes issue bounded file hints. `warmAsync` runs them on a joined helper thread
++//! before the pass returns so no worker outlives the prompt or shard (TF_FLASHNEXT_WARM_ASYNC=0: sync).
+ const std = @import("std");
+ const ple = @import("cuda_ple.zig");
+ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
+@@ -18,6 +19,30 @@ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
+     }
+ }
+ 
++/// A helper thread's hints for `warm`'s rows; `join` before the prompt or the table can go away.
++pub const Ahead = struct {
++    thread: ?std.Thread = null,
++    pub fn join(a: *Ahead) void {
++        if (a.thread) |t| t.join();
++        a.thread = null;
++    }
++};
++
++/// Whether warmAsync threads the hints: TF_FLASHNEXT_WARM_ASYNC, default on, "0" off.
++pub fn asyncOn(value: ?[]const u8) bool {
++    return if (value) |v| !std.mem.eql(u8, v, "0") else true;
++}
++
++pub fn warmAsync(g: anytype, tokens: []const u32, from: usize, to: usize) Ahead {
++    if (!g.warm_ahead or from >= to) return .{};
++    const on = asyncOn(if (std.c.getenv("TF_FLASHNEXT_WARM_ASYNC")) |v| std.mem.span(v) else null);
++    if (on) {
++        if (std.Thread.spawn(.{}, warm, .{ g, tokens, from, to })) |t| return .{ .thread = t } else |_| {}
++    }
++    warm(g, tokens, from, to);
++    return .{};
++}
++
+ test "PLE read-ahead: future hashes equal a full token history and flags leave no borrowed work" {
+     const Recorder = struct {
+         var ids: [128]i64 = undefined;
+@@ -76,3 +101,9 @@ test "PLE table warm-up: no read-ahead thread unless TF_FLASHNEXT_TABLE_WARM=1"
+     g.warm();
+     try std.testing.expect(g.warmer == null);
+ }
++
++test "PLE read-ahead thread: on unless TF_FLASHNEXT_WARM_ASYNC=0" {
++    try std.testing.expect(asyncOn(null));
++    try std.testing.expect(asyncOn("1"));
++    try std.testing.expect(!asyncOn("0"));
++}
+diff --git a/zig/src/families/flashnext/cuda_thor_select.zig b/zig/src/families/flashnext/cuda_thor_select.zig
+new file mode 100644
+index 000000000..ea9073146
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_thor_select.zig
+@@ -0,0 +1,75 @@
++//! AGX Thor's (sm_110) QSA block selection for prompt rows (thor_select.cu): fn_qsa_select's lists, bit for bit, as a
++//! radix select with each row's keys in registers (three digit steps instead of four passes over the scores in memory;
++//! the chosen blocks placed by warp ballots). Same arguments as fn_qsa_select, one CTA a row; the CTA's size and keys a
++//! thread follow the widest row's complete blocks, which changes no list. The default on compute capability 11.0 for
++//! attnRows calls of min_rows rows or more (prompt passes); TF_THOR_SELECT=0, shared decode rounds, any other GPU or
++//! build keep fn_qsa_select.
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const env = "TF_THOR_SELECT";
++pub const capability = 110;
++/// attnRows calls from this many rows: a prompt pass (shared decode rounds keep fn_qsa_select).
++pub const min_rows = 256;
++
++/// A launch config: threads a CTA and keys a thread (a tile of threads x kpt blocks; a wider row is read in tiles).
++pub const Config = struct { threads: u32, kpt: u32, symbol: [:0]const u8 };
++pub const configs = [_]Config{
++    .{ .threads = 128, .kpt = 8, .symbol = "tf_thor_select_128_8" },
++    .{ .threads = 128, .kpt = 16, .symbol = "tf_thor_select_128_16" },
++    .{ .threads = 256, .kpt = 16, .symbol = "tf_thor_select_256_16" },
++    .{ .threads = 256, .kpt = 32, .symbol = "tf_thor_select_256_32" },
++    .{ .threads = 512, .kpt = 32, .symbol = "tf_thor_select_512_32" },
++    .{ .threads = 512, .kpt = 64, .symbol = "tf_thor_select_512_64" },
++};
++
++/// The config for rows of up to `blocks` complete blocks (the Thor Python recipe's choice).
++pub fn pick(blocks: usize) usize {
++    return if (blocks <= 1024) 0 else if (blocks <= 2048) 1 else if (blocks <= 4096) 2 else if (blocks <= 8192) 3 else if (blocks <= 16384) 4 else 5;
++}
++
++/// On unless TF_THOR_SELECT=0 (the kill switch: fn_qsa_select).
++pub fn wanted(v: ?[]const u8) bool {
++    return if (v) |s| !std.mem.eql(u8, s, "0") else true;
++}
++
++pub const ThorSelect = struct {
++    mod: cuda.Module,
++    fns: [configs.len]cuda.Function,
++
++    /// The kernels on compute capability 11.0 unless TF_THOR_SELECT=0; null otherwise.
++    pub fn load(d: *const cuda.Driver) !?ThorSelect {
++        if (!wanted(if (std.c.getenv(env)) |v| std.mem.span(v) else null)) return null;
++        if (!cuda.kernels.available or cuda.kernels.thor_select.len == 0) return null;
++        if ((try d.capability(0)) != capability) return null;
++        var mod = try cuda.Module.load(d, cuda.kernels.thor_select);
++        errdefer mod.unload();
++        var fns: [configs.len]cuda.Function = undefined;
++        for (configs, &fns) |c, *f| f.* = try mod.function(c.symbol);
++        return .{ .mod = mod, .fns = fns };
++    }
++
++    pub fn unload(t: *ThorSelect) void {
++        t.mod.unload();
++    }
++
++    /// fn_qsa_select's launch with its arguments `a` for `rows` rows, the widest of them `blocks` complete blocks.
++    pub fn run(t: ThorSelect, stream: cuda.Stream, a: *cuda.Args, rows: usize, blocks: usize) !void {
++        const i = pick(blocks);
++        try cuda.launch.launch(t.fns[i], .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = configs[i].threads } }, stream, a);
++    }
++};
++
++test "TF_THOR_SELECT: on by default, only 0 turns it off" {
++    try std.testing.expect(wanted(null));
++    try std.testing.expect(wanted("1"));
++    try std.testing.expect(!wanted("0"));
++}
++
++test "a picked config's tile holds its widest row up to 32,768 blocks; wider rows take the widest config" {
++    for ([_]usize{ 1, 1024, 1025, 2048, 2049, 4096, 8192, 8193, 16384, 16385, 32768 }) |b| {
++        const c = configs[pick(b)];
++        try std.testing.expect(c.threads * c.kpt >= b);
++    }
++    try std.testing.expectEqual(@as(usize, configs.len - 1), pick(1 << 20));
++}
+diff --git a/zig/src/families/flashnext/cuda_thor_touch.zig b/zig/src/families/flashnext/cuda_thor_touch.zig
+new file mode 100644
+index 000000000..fe4b7abc4
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_thor_touch.zig
+@@ -0,0 +1,30 @@
++//! AGX Thor (sm_110, unified memory): pre-touch pass scratch at load instead of on the first prompt.
++//! Zero-fills every scratch buffer except the uploaded RoPE table once on compute capability 11.0;
++//! any other GPU or TF_THOR_TOUCH=0 leaves the buffers untouched (bit-identical behavior).
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const capability: u32 = 110;
++pub const touch_env = "TF_THOR_TOUCH";
++
++pub fn wanted(v: ?[]const u8) bool {
++    return if (v) |s| !std.mem.eql(u8, s, "0") else true;
++}
++
++pub fn touch(d: *const cuda.Driver, stream: cuda.Stream, bufs: []const cuda.DeviceBuffer, keep: u64) !void {
++    if ((try d.capability(0)) != capability) return;
++    if (!wanted(if (std.c.getenv(touch_env)) |v| std.mem.span(v) else null)) return;
++    var bytes: usize = 0;
++    for (bufs) |b| if (b.ptr != keep) {
++        try b.fill8(0, stream.handle);
++        bytes += b.len;
++    };
++    try stream.synchronize();
++    std.log.info("thor: pass scratch touched at load ({d} MiB; {s}=0 leaves it to the first prompt)", .{ bytes >> 20, touch_env });
++}
++
++test "TF_THOR_TOUCH: on by default, only 0 turns it off" {
++    try std.testing.expect(wanted(null));
++    try std.testing.expect(wanted("1"));
++    try std.testing.expect(!wanted("0"));
++}
+diff --git a/zig/src/native/cuda_vision_offer.zig b/zig/src/native/cuda_vision_offer.zig
+index 1e42b9e6d..e79be9e13 100644
+--- a/zig/src/native/cuda_vision_offer.zig
++++ b/zig/src/native/cuda_vision_offer.zig
+@@ -43,7 +43,7 @@ pub fn offer(v: anytype, open: ?api.VisionOpen) ?api.Vision {
+         return out;
+     }
+     if (comptime @hasDecl(T, "prepareVideo")) if (x.video_ids) |*vm| {
+-        out.video = .{ .prepare = Video(T).prepare, .video_token = vm[1], .group_open = x.marks.open, .group_close = x.marks.close, .markers = vm, .video_tokens = x.limits.video_tokens, .max_videos = x.limits.max_videos, .max_frames = x.limits.max_frames };
++        out.video = .{ .prepare = Video(T).prepare, .video_token = vm[1], .group_open = x.marks.open, .group_close = x.marks.close, .markers = vm, .video_tokens = x.limits.video_tokens, .max_videos = x.limits.max_videos, .max_frames = x.limits.max_frames, .time_first = if (comptime @hasDecl(T, "video_time_first")) vm[1] else null };
+     };
+     return out;
+ }
+diff --git a/zig/src/vision/qwen_cuda_media.zig b/zig/src/vision/qwen_cuda_media.zig
+index f14722257..29090d841 100644
+--- a/zig/src/vision/qwen_cuda_media.zig
++++ b/zig/src/vision/qwen_cuda_media.zig
+@@ -3,9 +3,11 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const vision = @import("qwen_cuda.zig");
+-pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
++/// The image rows one request holds in all (each image keeps one tower call's 4,096 at most).
++pub const max_image_tokens = 16384;
++pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4, video_tokens: u32 = 0, max_videos: u32 = 0, max_frames: u32 = 0 };
+ pub fn checkLimits(l: Limits) !void {
+-    if (l.image_tokens == 0 or l.image_tokens > 4096 or l.max_images == 0 or l.max_images > 64)
++    if (l.image_tokens == 0 or l.image_tokens > max_image_tokens or l.max_images == 0 or l.max_images > 64)
+         return error.BadImageLimits;
+ }
+ pub const Run = extern struct {
+@@ -64,16 +66,20 @@ pub fn placeholders(a: std.mem.Allocator, c: vision.Config, ids: []const u32, im
+     errdefer p.deinit();
+     var j: usize = 0;
+     for (ids, 0..) |id, at| {
+-        if (c.video_token) |video| if (id == video) return error.QwenVideoUnsupported;
+         if (j < p.runs.len and at == p.runs[j].at) {
+             const r = p.runs[j];
+             const im = images[j];
+             if (im.tokens != r.tokens() or im.pixels.len != r.patches() * vision.patch_width) return error.BadImagePatches;
+             if (ids[at - 1] != c.vision_start or ids[at + r.tokens()] != c.vision_end) return error.BadImagePlaceholders;
+-            for (ids[at..][0..r.tokens()]) |x| if (x != c.image_token) return error.BadImagePlaceholders;
++            // an image group's rows are <|image_pad|>; a video group's are <|video_pad|>
++            const mark = ids[at];
++            if (mark != c.image_token and (c.video_token == null or mark != c.video_token.?))
++                return error.BadImagePlaceholders;
++            for (ids[at..][0..r.tokens()]) |x| if (x != mark) return error.BadImagePlaceholders;
+             j += 1;
+         }
+-        if (id == c.image_token and p.src[at] < 0) return error.BadImagePlaceholders;
++        if ((id == c.image_token or (c.video_token != null and id == c.video_token.?)) and p.src[at] < 0)
++            return error.BadImagePlaceholders;
+     }
+     return p;
+ }
+@@ -201,5 +207,17 @@ test "an image plan bounds its grids, counts and limits, and lays out interleave
+     try std.testing.expectError(error.BadImagePlaceholders, Plan.init(a, 5, &.{.{ .at = 2, .gh = 4, .gw = 4 }}, .{}));
+     try std.testing.expectError(error.BadImageCount, Plan.init(a, 20, &.{ .{ .at = 2, .gh = 2, .gw = 2 }, .{ .at = 8, .gh = 2, .gw = 2 } }, .{ .max_images = 1 }));
+     try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .max_images = 65 }));
+-    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 4097 }));
++    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = max_image_tokens + 1 }));
++    try checkLimits(.{ .image_tokens = max_image_tokens, .max_images = 64 });
++}
++
++test "a request's images share the configured token budget, each at most one tower call's" {
++    const a = std.testing.allocator;
++    const runs = [_]Run{ .{ .at = 2, .gh = 128, .gw = 128 }, .{ .at = 5000, .gh = 128, .gw = 128 }, .{ .at = 9500, .gh = 128, .gw = 128 } };
++    var p = try Plan.init(a, 14000, &runs, .{ .image_tokens = max_image_tokens, .max_images = 4 });
++    defer p.deinit();
++    try std.testing.expectEqual(@as(usize, 3 * 4096), p.rows);
++    try std.testing.expectEqual(@as(i32, 2 * 4096), p.src[9500]);
++    try std.testing.expectError(error.BadImageGrid, Plan.init(a, 14000, &runs, .{ .max_images = 4 }));
++    try std.testing.expectError(error.BadImageGrid, Plan.init(a, 14000, &.{.{ .at = 2, .gh = 130, .gw = 128 }}, .{ .image_tokens = max_image_tokens }));
+ }
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index deec3bc78..ccec9fcf4 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -63,6 +63,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     if (std.mem.eql(u8, name, "hy4_engram_fp8")) return kk.hy4_engram_fp8;
+     inline for (.{ "hy4_mla_paged", "hy4_mla_attn_paged", "hy4_mla_c2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     if (std.mem.eql(u8, name, "hy4_index_paged")) return kk.hy4_index_paged;
++    if (std.mem.eql(u8, name, "thor_select")) return kk.thor_select;
+     if (std.mem.eql(u8, name, "contract_controls")) return if (options.controls) &controls.bytes else &.{};
+     return error.UnknownContractImage;
+ }
+-- 
+2.53.0.windows.3
+

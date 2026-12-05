@@ -1,0 +1,32 @@
+[
+  {
+    "label": "mxfp8_plain_disk",
+    "mode": "prose",
+    "c": 32,
+    "ok": "32/32",
+    "total_comp_tok": 8192,
+    "total_prompt_tok": 1691,
+    "wall_s": 26.37,
+    "agg_wall_tps": 310.7,
+    "agg_decode_tps": 324.3,
+    "per_agent_tps": 10.1,
+    "p50_ttft_ms": 1132.4,
+    "p95_ttft_ms": 2079.9,
+    "mean_tpr": 1.0
+  },
+  {
+    "label": "mxfp8_plain_disk",
+    "mode": "prose",
+    "c": 64,
+    "ok": "64/64",
+    "total_comp_tok": 16384,
+    "total_prompt_tok": 3403,
+    "wall_s": 52.7,
+    "agg_wall_tps": 310.9,
+    "agg_decode_tps": 324.4,
+    "per_agent_tps": 5.1,
+    "p50_ttft_ms": 2209.0,
+    "p95_ttft_ms": 4098.8,
+    "mean_tpr": 1.0
+  }
+]

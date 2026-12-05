@@ -1,0 +1,72 @@
+{
+  "rows": [
+    {
+      "kind": "decode",
+      "prompt": "code",
+      "sampling": "greedy",
+      "pass": 1,
+      "prompt_tokens": 42,
+      "cached_tokens": 15,
+      "completion_tokens": 600,
+      "prefill_tok_s": 604.4,
+      "ttft_s": 0.072,
+      "decode_tok_s": 36.23,
+      "tokens_per_round": 1.0,
+      "accepted": 0,
+      "drafted": 0,
+      "sha": "c86b09e5e7e4490c",
+      "error": null
+    },
+    {
+      "kind": "decode",
+      "prompt": "code",
+      "sampling": "card",
+      "pass": 1,
+      "prompt_tokens": 42,
+      "cached_tokens": 38,
+      "completion_tokens": 600,
+      "prefill_tok_s": 1272.1,
+      "ttft_s": 0.035,
+      "decode_tok_s": 36.32,
+      "tokens_per_round": 1.0,
+      "accepted": 0,
+      "drafted": 0,
+      "sha": "1be873f7ecc0bd59",
+      "error": null
+    },
+    {
+      "kind": "decode",
+      "prompt": "essay",
+      "sampling": "greedy",
+      "pass": 1,
+      "prompt_tokens": 36,
+      "cached_tokens": 15,
+      "completion_tokens": 600,
+      "prefill_tok_s": 654.8,
+      "ttft_s": 0.057,
+      "decode_tok_s": 36.03,
+      "tokens_per_round": 1.0,
+      "accepted": 0,
+      "drafted": 0,
+      "sha": "a2194aa4b03cb5b1",
+      "error": null
+    },
+    {
+      "kind": "decode",
+      "prompt": "essay",
+      "sampling": "card",
+      "pass": 1,
+      "prompt_tokens": 36,
+      "cached_tokens": 32,
+      "completion_tokens": 600,
+      "prefill_tok_s": 1051.2,
+      "ttft_s": 0.036,
+      "decode_tok_s": 36.33,
+      "tokens_per_round": 1.0,
+      "accepted": 0,
+      "drafted": 0,
+      "sha": "6e7c9cf6864d29dc",
+      "error": null
+    }
+  ]
+}

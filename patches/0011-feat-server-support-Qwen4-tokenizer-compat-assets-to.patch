@@ -1,0 +1,117 @@
+From 86c1f20c4b01f6b601726ab3707ed2a81105bb78 Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:48:13 -0500
+Subject: [PATCH 11/17] feat(server): support Qwen4 tokenizer-compat/ assets
+ (tokenizer, template, xgrammar) and reasoning_effort=off
+
+---
+ zig/src/server/fields.zig        |  8 +++++---
+ zig/src/server/hf_text.zig       | 12 +++++++++---
+ zig/src/server/hf_text_files.zig | 13 ++++++++++---
+ zig/src/server/server.zig        |  5 ++++-
+ 4 files changed, 28 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index b63c5f9c3..af4487801 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -221,9 +221,11 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
+         effort = k.field("reasoning_effort");
+     };
+     if (effort) |e| {
+-        if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
+-        out.effort = coerceEffort(e.string, levels);
+-        out.enable = !std.mem.eql(u8, e.string, "none");
++        if (e != .string) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
++        const canon = if (std.mem.eql(u8, e.string, "off")) "none" else e.string;
++        if (!isEffort(canon)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
++        out.effort = coerceEffort(canon, levels);
++        out.enable = !std.mem.eql(u8, canon, "none");
+     }
+     if (kw_object) if (enable) |on| {
+         out.enable = on.truthy();
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 945490b5c..21bec3db4 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -134,7 +134,10 @@ pub const HfText = struct {
+                 return error.Load;
+             };
+             t.overridden = true;
+-        } else try t.readTemplates(io, a, dir, config);
++        } else {
++            try t.readTemplates(io, a, dir, config);
++            if (t.source.len == 0 and !std.mem.eql(u8, read, dir)) try t.readTemplates(io, a, read, readJson(io, a, read, "tokenizer_config.json"));
++        }
+         if (template_override == null) t.source = @import("hf_text_parse.zig").builtIn(model_config, t.source) orelse t.source;
+         // DeepSeek-V4.x releases ship encoding.py, not Jinja: a checkpoint's Jinja is a third party's (--chat-template)
+         if (t.native_deepseek) {
+@@ -149,7 +152,7 @@ pub const HfText = struct {
+             problem.* = try std.fmt.allocPrint(pa, "invalid checkpoint EOS ({s})", .{@errorName(e)});
+             return error.Load;
+         };
+-        try t.readPostProcessor(io, a, dir);
++        try t.readPostProcessor(io, a, read);
+         if (t.source.len > 0) {
+             var diag: template.Diag = .{};
+             defer if (diag.msg.len > 0) gpa.free(diag.msg);
+@@ -422,7 +425,10 @@ pub const HfText = struct {
+         try globals.put(a, "thinking_mode", .{ .string = if (options.enable_thinking) "thinking" else "chat" });
+         var context: std.json.ObjectMap = .empty;
+         try context.put(a, "enable_thinking", .{ .bool = options.enable_thinking });
+-        if (options.reasoning_effort) |e| try context.put(a, "reasoning_effort", .{ .string = e });
++        if (options.reasoning_effort) |e| {
++            const mapped = if (std.mem.eql(u8, e, "none") and (std.mem.indexOf(u8, t.source, "'off'") != null or std.mem.indexOf(u8, t.source, "\"off\"") != null)) "off" else e;
++            try context.put(a, "reasoning_effort", .{ .string = mapped });
++        }
+         if (t.clear_thinking) |clear| try context.put(a, "clear_thinking", .{ .bool = options.clear_thinking orelse clear });
+         if (options.hidden_tools) |names| try context.put(a, "hidden_tools", try toStd(a, names));
+         var diag: template.Diag = .{};
+diff --git a/zig/src/server/hf_text_files.zig b/zig/src/server/hf_text_files.zig
+index 572612a9c..df3a93c99 100644
+--- a/zig/src/server/hf_text_files.zig
++++ b/zig/src/server/hf_text_files.zig
+@@ -21,14 +21,21 @@ pub fn readEosJson(io: std.Io, a: Allocator, dir: []const u8, name: []const u8,
+     return doc;
+ }
+ 
+-/// The checkpoint's tokenizer.json, else the tokenizer/ folder a pipeline keeps it in; `path` names what was read.
++/// The checkpoint's tokenizer.json, else tokenizer/ or tokenizer-compat/ (e.g. Qwen4); `path` names what was read.
+ pub fn openTokenizer(io: std.Io, a: Allocator, gpa: Allocator, dir: []const u8, path: *[]const u8) !tokenizer.Tokenizer {
+     path.* = dir;
+     return tokenizer.loadTokenizer(io, gpa, dir) catch |e| {
+-        if (e != error.FileNotFound) return e;
++        if (e != error.FileNotFound and e != error.UnsupportedModel) return e;
++        for ([_][]const u8{ "tokenizer", "tokenizer-compat" }) |sub| {
++            const cand = try std.fs.path.join(a, &.{ dir, sub });
++            if (tokenizer.loadTokenizer(io, gpa, cand)) |tok| {
++                path.* = cand;
++                return tok;
++            } else |_| {}
++        }
+         // the join lives in the caller's arena, so the fallback costs no allocation of its own
+         path.* = try std.fs.path.join(a, &.{ dir, "tokenizer" });
+-        return tokenizer.loadTokenizer(io, gpa, path.*);
++        return e;
+     };
+ }
+ 
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 14af21cfb..090befbe3 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -366,7 +366,10 @@ pub const Server = struct {
+         const a = srv.arena.allocator();
+         problem.* = blk: {
+             const dir = std.Io.Dir.cwd();
+-            const tok = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "tokenizer.json" }) catch break :blk "out of memory", a, .limited(256 << 20)) catch break :blk "the checkpoint has no tokenizer.json";
++            const tok = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "tokenizer.json" }) catch break :blk "out of memory", a, .limited(256 << 20)) catch
++                dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "tokenizer", "tokenizer.json" }) catch break :blk "out of memory", a, .limited(256 << 20)) catch
++                dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "tokenizer-compat", "tokenizer.json" }) catch break :blk "out of memory", a, .limited(256 << 20)) catch
++                break :blk "the checkpoint has no tokenizer.json";
+             const cfg_text = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "config.json" }) catch break :blk "out of memory", a, .limited(16 << 20)) catch break :blk "the checkpoint has no config.json";
+             const cfg = switch (json.parse(a, cfg_text) catch break :blk "out of memory") {
+                 .ok => |v| v,
+-- 
+2.53.0.windows.3
+

@@ -1,0 +1,62 @@
+[
+  {
+    "label": "exact_dflash2_disk",
+    "mode": "code",
+    "c": 1,
+    "ok": "1/1",
+    "total_comp_tok": 256,
+    "total_prompt_tok": 55,
+    "wall_s": 2.81,
+    "agg_wall_tps": 91.1,
+    "agg_decode_tps": 94.6,
+    "per_agent_tps": 94.2,
+    "p50_ttft_ms": 101.7,
+    "p95_ttft_ms": 101.7,
+    "mean_tpr": 3.2
+  },
+  {
+    "label": "exact_dflash2_disk",
+    "mode": "code",
+    "c": 8,
+    "ok": "8/8",
+    "total_comp_tok": 2048,
+    "total_prompt_tok": 432,
+    "wall_s": 9.68,
+    "agg_wall_tps": 211.5,
+    "agg_decode_tps": 220.1,
+    "per_agent_tps": 32.5,
+    "p50_ttft_ms": 419.6,
+    "p95_ttft_ms": 676.6,
+    "mean_tpr": 1.92
+  },
+  {
+    "label": "exact_dflash2_disk",
+    "mode": "code",
+    "c": 16,
+    "ok": "16/16",
+    "total_comp_tok": 4096,
+    "total_prompt_tok": 877,
+    "wall_s": 16.0,
+    "agg_wall_tps": 256.0,
+    "agg_decode_tps": 268.0,
+    "per_agent_tps": 16.9,
+    "p50_ttft_ms": 756.3,
+    "p95_ttft_ms": 1356.8,
+    "mean_tpr": 1.03
+  },
+  {
+    "label": "exact_dflash2_disk",
+    "mode": "code",
+    "c": 24,
+    "ok": "24/24",
+    "total_comp_tok": 6144,
+    "total_prompt_tok": 1326,
+    "wall_s": 20.99,
+    "agg_wall_tps": 292.8,
+    "agg_decode_tps": 308.4,
+    "per_agent_tps": 12.8,
+    "p50_ttft_ms": 1096.7,
+    "p95_ttft_ms": 1960.6,
+    "mean_tpr": 1.01
+  }
+]

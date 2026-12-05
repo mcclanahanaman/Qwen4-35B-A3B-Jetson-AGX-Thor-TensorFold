@@ -1,0 +1,9 @@
+bin/
+lib/
+build/
+models/
+*.log
+*.pid
+*.tmp
+.DS_Store
+__pycache__/

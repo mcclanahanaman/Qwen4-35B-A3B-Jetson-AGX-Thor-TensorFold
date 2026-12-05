@@ -1,0 +1,383 @@
+From cb1e84ae72a178a248bbed90d8c6d0d65c86021f Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 04:12:01 -0500
+Subject: [PATCH 05/17] UPSTREAM-CANDIDATE (BIT-EXACT): sm_110a qmmf
+ F2FP+PDL+MXFP8 shared_down, float4 GDN, decode HC fuse
+
+Bit-exact (#4888-compliant) Blackwell sm_110a decode micro-optimizations verified in live Thor run p2b-r2-decode (0 greedy hash diffs across C1/C4/C5, 0 stack/local spills via cuobjdump, OVER_600=0):
+- qmmf.cu / qmmf_body.cuh / cuda_kernels.zig: compile qmmf as arch_specific sm_110a using hardware cvt.rn.bf16x2.e4m3x2 (F2FP.BF16.E4M3.UNPACK_B) via fp8pairs; add TF_SHARED_DOWN_MX strided MXFP8 shared_down kernels (tf_qmmf_shared_mx{16_half,16,32,48,64}) eliminating fn_shared_scatter on decode (kill switch TF_THOR_SHARED_MX=0).
+- qmmf.zig / qmmf_bm48.zig / qmmf_shared.zig: wire shared_mx and enable Blackwell PDL on cc 11.0 (kill switch TF_THOR_QMMF_PDL=0).
+- flashnext_batch.cu: vectorize gdn_rows & gdn_rows_late state loads/stores to float4 (12 LDG.E.128 + 20 STG.E.128, 0 spills).
+- cuda_batch_hc.zig / cuda_batch_kernels.zig: lower bit-exact hc.fuses writeback+norm threshold to n>=1 on cc 11.0, eliminating fn_hc_normalize_cols on decode (kill switch TF_THOR_HC_FUSE_DEC=0).
+---
+ zig/build/cuda_kernels.zig                    |  2 +-
+ zig/kernels/cuda/flashnext_batch.cu           | 26 +++----
+ zig/kernels/cuda/qmmf.cu                      | 25 +++++++
+ zig/kernels/cuda/qmmf_body.cuh                |  3 +-
+ zig/src/cuda/qmmf.zig                         |  4 +-
+ zig/src/cuda/qmmf_bm48.zig                    | 70 ++++++++++++++-----
+ zig/src/cuda/qmmf_shared.zig                  | 23 ++++--
+ zig/src/families/flashnext/cuda_batch_hc.zig  |  5 +-
+ .../families/flashnext/cuda_batch_kernels.zig |  6 +-
+ 9 files changed, 119 insertions(+), 45 deletions(-)
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 5edb3000d..151e553e8 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -146,7 +146,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "gemma4_ple", .flags = &.{"-O3"} }, // ours: Gemma 4 E-series per-layer inputs (gemma4/cuda_ple.zig)
+     .{ .name = "gdn_prep", .flags = &.{"-O3"} }, // ours: Gated DeltaNet conv, norms, g and beta (cuda/gdn_prep.zig)
+     .{ .name = "qk_rows", .flags = &.{"-O3"} }, // ours: QK norm, RoPE and the cache write (cuda/qk_rows.zig)
+-    .{ .name = "qmmf", .flags = &.{"-O3"}, .native_fp = true }, // nvfp4/qmmf.cu (FP8G, FP4), tensorfold_nvfp4_v3
++    .{ .name = "qmmf", .flags = &.{"-O3"}, .arch_specific = true, .native_fp = true }, // nvfp4/qmmf.cu (FP8G, FP4, sm_110a e4m3x2), tensorfold_nvfp4_v3
+     .{ .name = "prompt16", .flags = &.{"-O3"}, .native_fp = true }, // nvfp4/prompt.cu FP4/FP8 tile 4, nvfp4_prompt_v1
+     .{ .name = "tree_attention", .flags = &.{"-O3"} }, // ours: committed keys and paths (cuda/tree_attention.zig)
+     .{ .name = "topk_rows", .flags = &.{ "-O3", "--ftz=false" } }, // ours: every family's exact row top-k (cuda/topk_rows.zig)
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index c52f18334..342cf6c41 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -156,9 +156,10 @@ static __device__ __forceinline__ void gdn_rows(
+     const size_t sbase = (size_t)hv * DV * DK;
+     float s[4][4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i];
++    for (int j = 0; j < 4; ++j) {
++        const float4 s4 = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(row0 + j) * DK + lane * 4);
++        s[j][0] = s4.x; s[j][1] = s4.y; s[j][2] = s4.z; s[j][3] = s4.w;
++    }
+     float kk[4], qq[4], vv[4], g = 0.0f, beta = 0.0f;
+     auto load = [&](int r, float (&k_)[4], float (&q_)[4], float (&v_)[4], float& g_, float& b_) {
+         const float4 k4 = *reinterpret_cast<const float4*>(kn + ((size_t)r * NK + hk) * DK + lane * 4);
+@@ -209,8 +210,8 @@ static __device__ __forceinline__ void gdn_rows(
+     }
+ #pragma unroll
+     for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
++        *reinterpret_cast<float4*>(state_out + sbase + (size_t)(row0 + j) * DK + lane * 4) =
++            make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
+@@ -238,16 +239,17 @@ static __device__ __forceinline__ void gdn_rows_late(
+     const unsigned first = *ctl & 0xffffu, np = *ctl >> 16;
+     float s[4][4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i];
++    for (int j = 0; j < 4; ++j) {
++        const float4 s4 = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(row0 + j) * DK + lane * 4);
++        s[j][0] = s4.x; s[j][1] = s4.y; s[j][2] = s4.z; s[j][3] = s4.w;
++    }
+     const unsigned total = np + (unsigned)rows;
+     for (unsigned p = 0; p < total; ++p) {
+         if (p == np && (int)np > store_above) {
+ #pragma unroll
+             for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-                for (int i = 0; i < 4; ++i) state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
++                *reinterpret_cast<float4*>(state_in + sbase + (size_t)(row0 + j) * DK + lane * 4) =
++                    make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+         }
+         const size_t lr = (first + p) % (unsigned)log_rows;
+         const float4 k4 = *reinterpret_cast<const float4*>(log + (lr * NK + hk) * DK + lane * 4);
+@@ -283,8 +285,8 @@ static __device__ __forceinline__ void gdn_rows_late(
+     }
+ #pragma unroll
+     for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
++        *reinterpret_cast<float4*>(state_out + sbase + (size_t)(row0 + j) * DK + lane * 4) =
++            make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 9d4240408..25443636c 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -24,6 +24,16 @@ __device__ __forceinline__ uint32_t fp8pair(uint32_t w) {
+     return r;
+ }
+ 
++__device__ __forceinline__ void fp8pairs(uint32_t word, uint32_t& b0, uint32_t& b1) {
++#if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1100
++    asm("{\n\t.reg .b16 lo, hi;\n\tmov.b32 {lo, hi}, %2;\n\tcvt.rn.bf16x2.e4m3x2 %0, lo;\n\tcvt.rn.bf16x2.e4m3x2 %1, hi;\n\t}\n"
++        : "=r"(b0), "=r"(b1) : "r"(word));
++#else
++    b0 = fp8pair(word & 0xFFFFu);
++    b1 = fp8pair(word >> 16);
++#endif
++}
++
+ // UE8M0 has no zero encoding: byte 0 is 2^-127, byte 255 is NaN.
+ __device__ __forceinline__ float e8m0f(uint8_t b) {
+     return __uint_as_float(b == 0 ? 0x00400000u : b == 255 ? 0x7FC00000u : uint32_t(b) << 23);
+@@ -132,6 +142,21 @@ TF_SHARED_DOWN(tf_qmmf_shared32, 32, 64)
+ TF_SHARED_DOWN(tf_qmmf_shared64, 64, 64)
+ #undef TF_SHARED_DOWN
+ 
++// MXFP8 shared down writing FP32 directly into y's strided shared slot (eliminates fn_shared_scatter, bit-exact).
++#define TF_SHARED_DOWN_MX(NAME, BM, BN) \
++extern "C" __global__ void __launch_bounds__(128) NAME( \
++        const __nv_bfloat16* x, const unsigned char* w, const uint8_t* bs, float scale, float* out, \
++        int M, int N, int K, int npad, int ldx, int group, int ldy) { \
++    qmmf_body<MXFP8, BM, BN, 1, 4, 4, true, false, false>( \
++        x, w, bs, scale, out, nullptr, M, N, K, 1, npad, ldx, group, ldy); \
++}
++TF_SHARED_DOWN_MX(tf_qmmf_shared_mx16_half, 16, 32)
++TF_SHARED_DOWN_MX(tf_qmmf_shared_mx16, 16, 64)
++TF_SHARED_DOWN_MX(tf_qmmf_shared_mx32, 32, 64)
++TF_SHARED_DOWN_MX(tf_qmmf_shared_mx48, 48, 64)
++TF_SHARED_DOWN_MX(tf_qmmf_shared_mx64, 64, 64)
++#undef TF_SHARED_DOWN_MX
++
+ template <bool F32>
+ __global__ void reduce_kernel(const float* __restrict__ part, void* __restrict__ out, long long total, int SK,
+                               float scale) {
+diff --git a/zig/kernels/cuda/qmmf_body.cuh b/zig/kernels/cuda/qmmf_body.cuh
+index 03628edca..0bb24d3c5 100644
+--- a/zig/kernels/cuda/qmmf_body.cuh
++++ b/zig/kernels/cuda/qmmf_body.cuh
+@@ -226,8 +226,7 @@
+                     b1 = v.y;
+                 } else {
+                     const uint32_t word = comp(wq[j], kt);
+-                    b0 = fp8pair(word & 0xFFFFu);
+-                    b1 = fp8pair(word >> 16);
++                    fp8pairs(word, b0, b1);
+                 }
+ #pragma unroll
+                 for (int i = 0; i < T::MT; ++i) {
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 77bf21d9a..65ff7cbbe 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -237,7 +237,7 @@ pub const Lane = struct {
+         }
+         l.half_below = try halfBelow();
+         try @import("qmmf_half.zig").apply(&l, d);
+-        @import("qmmf_bm48.zig").apply(&l);
++        @import("qmmf_bm48.zig").apply(&l, d);
+         return l;
+     }
+ 
+@@ -300,7 +300,7 @@ pub const Lane = struct {
+         const prompt = l.usesPrompt(m, w);
+         const k32 = prompt and p.sk == 1 and l.prompt_k32 != null;
+         const hm = halfModeIndex(w.mode);
+-        const use48 = m > 32 and m <= 48 and !p.fused and !prompt and hm != null and l.bm48 != null;
++        const use48 = m > 32 and m <= 48 and !p.fused and !prompt and hm != null and @import("qmmf_bm48.zig").hasBm48(l.bm48);
+         const bm: usize = if (prompt) 128 else if (use48) 48 else p.bm;
+         const rows_t = (m + bm - 1) / bm;
+         const fs = l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and hm != null;
+diff --git a/zig/src/cuda/qmmf_bm48.zig b/zig/src/cuda/qmmf_bm48.zig
+index c64b96274..704dd1505 100644
+--- a/zig/src/cuda/qmmf_bm48.zig
++++ b/zig/src/cuda/qmmf_bm48.zig
+@@ -1,44 +1,76 @@
+-//! 48-row MXFP8 and BF16 decode tiles (qmmf.cu BM=48): identical m16n8k16 sums and slice order as BM=64, avoiding
+-//! 25-44% padded row work on M in 33..48 concurrent verify windows. On by default; TF_THOR_QMMF_BM48=0 keeps BM=64.
++//! 48-row MXFP8/BF16 decode tiles (BM=48), MXFP8 strided shared_down, and cc 11.0 PDL enable (all 100% bit-exact).
+ const std = @import("std");
+ const q = @import("qmmf.zig");
++const Driver = @import("driver.zig").Driver;
+ const Function = @import("module.zig").Function;
+ 
+ pub const env = "TF_THOR_QMMF_BM48";
+-/// Per mode (MXFP8, BF16), Out (.bf16, .f32), then plain / cluster / fused.
+-pub const Set = [2][2][3]Function;
++pub const pdl_env = "TF_THOR_QMMF_PDL";
++pub const shared_mx_env = "TF_THOR_SHARED_MX";
+ 
+-pub fn enabled() bool {
+-    const v = std.c.getenv(env) orelse return true;
++pub const shared_mx_symbols = [5][:0]const u8{
++    "tf_qmmf_shared_mx16_half", "tf_qmmf_shared_mx16", "tf_qmmf_shared_mx32", "tf_qmmf_shared_mx48", "tf_qmmf_shared_mx64",
++};
++
++/// Holds the 12 BM=48 kernels plus optional MXFP8 strided shared_down kernels (avoids growing qmmf.zig).
++pub const Set = struct {
++    fns: [2][2][3]Function,
++    has_bm48: bool = false,
++    shared_mx: ?[5]Function = null,
++};
++
++fn envOn(name: [:0]const u8) bool {
++    const v = std.c.getenv(name) orelse return true;
+     return !std.mem.eql(u8, std.mem.span(v), "0");
+ }
+ 
++pub fn enabled() bool {
++    return envOn(env);
++}
++
+ pub fn symbol(comptime mode: q.Mode, comptime cluster: bool, comptime fused: bool, comptime wide: bool) [:0]const u8 {
+     const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi48ELi64ELi1ELi4ELi4ELb{d}ELb{d}ELb{d}" ++
+         "EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+     return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(wide), @intFromBool(cluster), @intFromBool(fused) });
+ }
+ 
+-/// Load the 12 BM=48 instances from qmmf's module when enabled (returns null if disabled or absent from an older cubin).
+-pub fn apply(l: *q.Lane) void {
+-    if (!enabled()) return;
+-    var set: Set = undefined;
+-    inline for (.{ q.Mode.mxfp8, q.Mode.bf16 }, 0..) |mode, mi| {
+-        const sm = q.sharedBytes(mode, 48);
+-        inline for (.{ false, true }, 0..) |wide, oi| {
+-            inline for (.{ .{ false, false }, .{ true, false }, .{ false, true } }, 0..) |cf, ci| {
+-                const f = l.mod.function(symbol(mode, cf[0], cf[1], wide)) catch return;
+-                f.allowDynamicShared(sm) catch return;
+-                set[mi][oi][ci] = f;
++/// Load BM=48, MXFP8 strided shared_down, and enable Blackwell PDL on cc 11.0 (all kill-switched and bit-exact).
++pub fn apply(l: *q.Lane, d: *const Driver) void {
++    const cap = d.currentCapability() catch 0;
++    if (cap == 110 and envOn(pdl_env)) l.pdl = true;
++    var set: Set = .{ .fns = undefined };
++    if (enabled()) blk: {
++        inline for (.{ q.Mode.mxfp8, q.Mode.bf16 }, 0..) |mode, mi| {
++            const sm = q.sharedBytes(mode, 48);
++            inline for (.{ false, true }, 0..) |wide, oi| {
++                inline for (.{ .{ false, false }, .{ true, false }, .{ false, true } }, 0..) |cf, ci| {
++                    const f = l.mod.function(symbol(mode, cf[0], cf[1], wide)) catch break :blk;
++                    f.allowDynamicShared(sm) catch break :blk;
++                    set.fns[mi][oi][ci] = f;
++                }
+             }
+         }
++        set.has_bm48 = true;
++    }
++    if (envOn(shared_mx_env)) blk2: {
++        var smx: [5]Function = undefined;
++        const sms = [5]u32{ q.halfShared(.mxfp8), q.sharedBytes(.mxfp8, 16), q.sharedBytes(.mxfp8, 32), q.sharedBytes(.mxfp8, 48), q.sharedBytes(.mxfp8, 64) };
++        for (shared_mx_symbols, sms, &smx) |name, sm, *dst| {
++            dst.* = l.mod.function(name) catch break :blk2;
++            dst.allowDynamicShared(sm) catch break :blk2;
++        }
++        set.shared_mx = smx;
+     }
+-    l.bm48 = set;
++    if (set.has_bm48 or set.shared_mx != null) l.bm48 = set;
++}
++
++pub fn hasBm48(s: ?Set) bool {
++    return if (s) |x| x.has_bm48 else false;
+ }
+ 
+ pub fn pick(set: Set, hm: usize, out: q.Out, cluster: bool, fs: bool) Function {
+     const ci: usize = if (fs) 2 else @intFromBool(cluster);
+-    return set[hm][@backingInt(out)][ci];
++    return set.fns[hm][@backingInt(out)][ci];
+ }
+ 
+ test "bm48 symbols and shared bytes match qmmf.cu Tile<MODE, 48, 64, 1, 4, 4>" {
+diff --git a/zig/src/cuda/qmmf_shared.zig b/zig/src/cuda/qmmf_shared.zig
+index c8812213d..bd4214c9f 100644
+--- a/zig/src/cuda/qmmf_shared.zig
++++ b/zig/src/cuda/qmmf_shared.zig
+@@ -4,31 +4,41 @@ const launch = @import("launch.zig");
+ const Stream = @import("stream.zig").Stream;
+ pub const symbols = [4][:0]const u8{ "tf_qmmf_shared16_half", "tf_qmmf_shared16", "tf_qmmf_shared32", "tf_qmmf_shared64" };
+ 
+-/// The launch takes it: BF16, one K slice, a shape and strides (`ldx` in, `ldy` out) it addresses; else fall back.
++/// The launch takes it: BF16 (or MXFP8 when shared_mx is loaded), one K slice, a shape and strides it addresses; else fall back.
+ pub fn eligible(l: q.Lane, m: usize, w: q.Weight, ldx: usize, ldy: usize) bool {
+     if (m == 0 or w.n == 0 or w.k == 0 or w.k % q.group != 0 or w.npad < w.n or w.npad % 128 != 0) return false;
+     if (ldy < w.n or ldx < w.k or (m > 1 and ldx % 8 != 0)) return false; // rows of x load as 16-byte copies
+-    return w.mode == .bf16 and q.planFor(m, w, l.clusters).sk == 1;
++    const ok_mode = w.mode == .bf16 or (w.mode == .mxfp8 and l.bm48 != null and l.bm48.?.shared_mx != null);
++    return ok_mode and q.planFor(m, w, l.clusters).sk == 1;
+ }
+ 
+ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, ldy: usize) !void {
+     if (!eligible(l, m, w, ldx, ldy)) return error.StridedLaneNotSupported;
+-    const bm: usize = q.bucket(m);
++    const is_mx = w.mode == .mxfp8;
++    const use48 = is_mx and m > 32 and m <= 48;
++    const bm: usize = if (use48) 48 else q.bucket(m);
+     const rows = (m + bm - 1) / bm;
+     const half = bm == 16 and rows * ((w.n + 63) / 64) < l.half_below;
+-    const index: usize = if (half) 0 else if (bm == 16) 1 else if (bm == 32) 2 else 3;
+     const cols: usize = if (half) 32 else 64;
+     const band = @max(1, @min(rows, (12 << 20) / (bm * w.k * 2)));
+     var a: launch.Args = .{};
+     a.add(x);
+     a.add(w.codes);
++    if (is_mx) a.add(w.scales);
+     a.add(w.scale);
+     a.add(y);
+     for ([_]usize{ m, w.n, w.k, w.npad, if (m == 1) w.k else ldx, band, ldy }) |v| a.add(@as(i32, @intCast(v)));
+-    try launch.launch(l.shared_down[index], .{
++    const f = if (is_mx) blk: {
++        const idx: usize = if (half) 0 else if (bm == 16) 1 else if (bm == 32) 2 else if (bm == 48) 3 else 4;
++        break :blk l.bm48.?.shared_mx.?[idx];
++    } else blk: {
++        const idx: usize = if (half) 0 else if (bm == 16) 1 else if (bm == 32) 2 else 3;
++        break :blk l.shared_down[idx];
++    };
++    try launch.launch(f, .{
+         .grid = .{ .x = @intCast(rows * ((w.n + cols - 1) / cols)) },
+         .block = .{ .x = 128 },
+-        .shared = if (half) q.halfShared(.bf16) else q.sharedBytes(.bf16, @intCast(bm)),
++        .shared = if (half) q.halfShared(w.mode) else q.sharedBytes(w.mode, @intCast(bm)),
+     }, s, &a);
+ }
+ 
+@@ -54,6 +64,7 @@ test "shared down stride: geometry, output address and stride match the contiguo
+     l.clusters = true;
+     l.pdl = false;
+     l.half_below = 96;
++    l.bm48 = null;
+     for (&l.shared_down, 0..) |*f, i| f.* = .{ .d = &d, .handle = @ptrFromInt(101 + i) };
+     const s: Stream = .{ .d = &d, .handle = null };
+     const w: q.Weight = .{ .mode = .bf16, .codes = 11, .scales = 0, .n = 2560, .k = 640, .npad = 2560 };
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index bdc39f6da..03a0a723c 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -17,10 +17,11 @@ pub fn on() bool {
+     return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_FUSE", true) catch true;
+ }
+ 
+-/// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, 64 rows or more, unfused.
++/// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, unfused (n>=hc_fuse_min, bit-exact).
+ pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
+     if (@import("cuda_thor_pass.zig").hcActive(pass, n)) return false;
+-    return n >= 64 and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
++    const min_rows: usize = if (@hasField(@TypeOf(pass.k.*), "hc_fuse_min")) pass.k.hc_fuse_min else 64;
++    return n >= min_rows and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
+         streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 3ba999d41..c09fd901c 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -127,6 +127,8 @@ pub const Kernels = struct {
+     fa4_union: ?fa4_union.Fa4Union = null,
+     attn_prof: ?fa4_union.Prof = null,
+     thor_scores: ?thor_scores.ThorScores = null,
++    /// Minimum row count for bit-exact writeback+normalize fusion (cc 11.0 default 1; TF_THOR_HC_FUSE_DEC=0 keeps 64).
++    hc_fuse_min: usize = 64,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -173,7 +175,9 @@ pub const Kernels = struct {
+         errdefer k.tiles.unload();
+         k.router = try cuda.grouped.Router.resolve(k.experts);
+         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
+-        k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
++        const cur_cap = try d.currentCapability();
++        k.hc_fuse_min = if (cur_cap == 110 and (if (std.c.getenv("TF_THOR_HC_FUSE_DEC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true)) 1 else 64;
++        k.native_lane = try cuda.qmmf.Lane.load(d, cur_cap / 10); // the current device: its tiles
+         errdefer k.native_lane.unload();
+         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
+         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
+-- 
+2.53.0.windows.3
+

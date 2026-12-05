@@ -1,0 +1,47 @@
+[
+  {
+    "label": "mxfp8_dflash2_disk",
+    "mode": "prose",
+    "c": 8,
+    "ok": "8/8",
+    "total_comp_tok": 2048,
+    "total_prompt_tok": 411,
+    "wall_s": 9.61,
+    "agg_wall_tps": 213.2,
+    "agg_decode_tps": 221.5,
+    "per_agent_tps": 30.5,
+    "p50_ttft_ms": 390.7,
+    "p95_ttft_ms": 630.6,
+    "mean_tpr": 1.68
+  },
+  {
+    "label": "mxfp8_dflash2_disk",
+    "mode": "prose",
+    "c": 16,
+    "ok": "16/16",
+    "total_comp_tok": 4096,
+    "total_prompt_tok": 835,
+    "wall_s": 14.55,
+    "agg_wall_tps": 281.5,
+    "agg_decode_tps": 295.2,
+    "per_agent_tps": 18.8,
+    "p50_ttft_ms": 706.8,
+    "p95_ttft_ms": 1265.3,
+    "mean_tpr": 1.06
+  },
+  {
+    "label": "mxfp8_dflash2_disk",
+    "mode": "prose",
+    "c": 24,
+    "ok": "24/24",
+    "total_comp_tok": 6144,
+    "total_prompt_tok": 1263,
+    "wall_s": 20.19,
+    "agg_wall_tps": 304.4,
+    "agg_decode_tps": 320.1,
+    "per_agent_tps": 13.4,
+    "p50_ttft_ms": 1026.3,
+    "p95_ttft_ms": 1819.9,
+    "mean_tpr": 1.02
+  }
+]

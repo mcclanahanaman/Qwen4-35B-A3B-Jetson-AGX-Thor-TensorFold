@@ -1,0 +1,374 @@
+From 020b4a6c24fa394f95bbd4a505be99ce584e80cf Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 02:49:00 -0500
+Subject: [PATCH 04/17] UPSTREAM-CANDIDATE: bit-exact decode GEMM tiles (qmm
+ BM32/48, qmmf BM48, sm_110 fused split-K), HeadManyKey graph cache fix, and
+ lossless MTP draft cutoff
+
+---
+ zig/kernels/cuda/qmm.cu                       | 10 +++-
+ zig/kernels/cuda/qmmf.cu                      | 12 +++++
+ zig/src/cuda/qmmf.zig                         | 12 +++--
+ zig/src/cuda/qmmf_bm48.zig                    | 51 +++++++++++++++++++
+ .../families/flashnext/cuda_batch_kernels.zig | 16 ++++++
+ zig/src/families/flashnext/cuda_mtp.zig       | 18 +++----
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |  4 +-
+ zig/src/families/flashnext/cuda_prompt.zig    |  2 +-
+ zig/src/families/flashnext/cuda_tiles.zig     | 19 ++++---
+ .../families/flashnext/cuda_window_graph.zig  |  3 +-
+ zig/src/families/flashnext/fused_split.zig    | 10 +++-
+ 11 files changed, 129 insertions(+), 28 deletions(-)
+ create mode 100644 zig/src/cuda/qmmf_bm48.zig
+
+diff --git a/zig/kernels/cuda/qmm.cu b/zig/kernels/cuda/qmm.cu
+index 64066f79c..786393138 100644
+--- a/zig/kernels/cuda/qmm.cu
++++ b/zig/kernels/cuda/qmm.cu
+@@ -224,8 +224,16 @@ __global__ void reduce_kernel(const float* __restrict__ part, void* __restrict__
+ }
+ } // namespace tf_qmm
+ 
+-// Decode lane: groups of 32, 16 rows, 64 columns, one by four warps, four stages, bf16 out.
++// Decode lane: groups of 32, 16/32/48 rows, 64 columns, one by four warps, four stages, bf16 out (bit-identical).
+ template __global__ void tf_qmm::qmm_kernel<32, 16, 64, 1, 4, 4, false, false, false>(
+     const __nv_bfloat16* __restrict__, const float* __restrict__, const uint32_t* __restrict__,
+     const __nv_bfloat16* __restrict__, const __nv_bfloat16* __restrict__, void* __restrict__, float* __restrict__, int,
+     int, int, int, int, int, int);
++template __global__ void tf_qmm::qmm_kernel<32, 32, 64, 1, 4, 4, false, false, false>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const uint32_t* __restrict__,
++    const __nv_bfloat16* __restrict__, const __nv_bfloat16* __restrict__, void* __restrict__, float* __restrict__, int,
++    int, int, int, int, int, int);
++template __global__ void tf_qmm::qmm_kernel<32, 48, 64, 1, 4, 4, false, false, false>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const uint32_t* __restrict__,
++    const __nv_bfloat16* __restrict__, const __nv_bfloat16* __restrict__, void* __restrict__, float* __restrict__, int,
++    int, int, int, int, int, int);
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 1ae53bbe0..9d4240408 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -276,6 +276,18 @@ FUSE_DECODE(BF16, 16, true)
+ FUSE_DECODE(BF16, 32, false)
+ FUSE_DECODE(BF16, 32, true)
+ #undef FUSE_DECODE
++// 48-row decode tile (M in 33..48): identical m16n8k16 chains and slice order as BM=64, 25% less padded work.
++#define BM48_INST(MODE, F32, CLUSTER, FUSE) \
++    template __global__ void qmmf_kernel<MODE, 48, 64, 1, 4, 4, F32, CLUSTER, FUSE>( \
++        const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, \
++        void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++#define BM48_MODE(MODE) \
++    BM48_INST(MODE, false, false, false) BM48_INST(MODE, false, true, false) BM48_INST(MODE, false, false, true) \
++    BM48_INST(MODE, true, false, false) BM48_INST(MODE, true, true, false) BM48_INST(MODE, true, false, true)
++BM48_MODE(MXFP8)
++BM48_MODE(BF16)
++#undef BM48_MODE
++#undef BM48_INST
+ // Prompt tiles retain the same m16n8k16 chains and fused slice boundaries as the 64x64 instances.
+ #define BF16_PROMPT(F32, FUSE) \
+     template __global__ void qmmf_kernel<BF16, 128, 128, 2, 4, 3, F32, false, FUSE>( \
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 60f4a6ca6..77bf21d9a 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -186,6 +186,7 @@ pub const Lane = struct {
+     reduce: [2]Function, // by Out
+     half: [2][2][2]Function, // by halfModeIndex, Out, then plain / cluster
+     half_n: ?@import("qmmf_half.zig").Set = null, // TF_QMMF_HALF_BN: FP4, FP8 and FP8G half tiles too
++    bm48: ?@import("qmmf_bm48.zig").Set = null, // TF_THOR_QMMF_BM48: 48-row MXFP8/BF16 decode tile (M in 33..48)
+     half_below: usize = half_below_default,
+     shared_down: [4]Function = undefined,
+     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
+@@ -236,6 +237,7 @@ pub const Lane = struct {
+         }
+         l.half_below = try halfBelow();
+         try @import("qmmf_half.zig").apply(&l, d);
++        @import("qmmf_bm48.zig").apply(&l);
+         return l;
+     }
+ 
+@@ -297,14 +299,14 @@ pub const Lane = struct {
+         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
+         const prompt = l.usesPrompt(m, w);
+         const k32 = prompt and p.sk == 1 and l.prompt_k32 != null;
+-        const bm: usize = if (prompt) 128 else p.bm;
+-        const rows_t = (m + bm - 1) / bm;
+         const hm = halfModeIndex(w.mode);
+-        // fuse_split_n: a cluster call this wide on the fused form (row tile 64: the fused instance), one block a tile
++        const use48 = m > 32 and m <= 48 and !p.fused and !prompt and hm != null and l.bm48 != null;
++        const bm: usize = if (prompt) 128 else if (use48) 48 else p.bm;
++        const rows_t = (m + bm - 1) / bm;
+         const fs = l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and hm != null;
+         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
+         const half = (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
+-        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
++        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (use48) @import("qmmf_bm48.zig").pick(l.bm48.?, hm.?, out, p.cluster, fs) else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
+         const cols: usize = if (prompt) 128 else if (half) 32 else bn;
+         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
+         var args: launch_.Args = .{};
+@@ -324,7 +326,7 @@ pub const Lane = struct {
+         try launch_.launch(f, .{
+             .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (p.fused or fs) 1 else p.sk },
+             .block = .{ .x = if (prompt) 256 else threads, .y = 1, .z = 1 },
+-            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
++            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, @intCast(bm)),
+             .cluster = if (p.cluster and !fs) .{ .x = 1, .y = 1, .z = p.sk } else null,
+             .pdl = l.pdl and !prompt, // the prompt entries do not wait
+         }, s, &args);
+diff --git a/zig/src/cuda/qmmf_bm48.zig b/zig/src/cuda/qmmf_bm48.zig
+new file mode 100644
+index 000000000..c64b96274
+--- /dev/null
++++ b/zig/src/cuda/qmmf_bm48.zig
+@@ -0,0 +1,51 @@
++//! 48-row MXFP8 and BF16 decode tiles (qmmf.cu BM=48): identical m16n8k16 sums and slice order as BM=64, avoiding
++//! 25-44% padded row work on M in 33..48 concurrent verify windows. On by default; TF_THOR_QMMF_BM48=0 keeps BM=64.
++const std = @import("std");
++const q = @import("qmmf.zig");
++const Function = @import("module.zig").Function;
++
++pub const env = "TF_THOR_QMMF_BM48";
++/// Per mode (MXFP8, BF16), Out (.bf16, .f32), then plain / cluster / fused.
++pub const Set = [2][2][3]Function;
++
++pub fn enabled() bool {
++    const v = std.c.getenv(env) orelse return true;
++    return !std.mem.eql(u8, std.mem.span(v), "0");
++}
++
++pub fn symbol(comptime mode: q.Mode, comptime cluster: bool, comptime fused: bool, comptime wide: bool) [:0]const u8 {
++    const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi48ELi64ELi1ELi4ELi4ELb{d}ELb{d}ELb{d}" ++
++        "EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
++    return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(wide), @intFromBool(cluster), @intFromBool(fused) });
++}
++
++/// Load the 12 BM=48 instances from qmmf's module when enabled (returns null if disabled or absent from an older cubin).
++pub fn apply(l: *q.Lane) void {
++    if (!enabled()) return;
++    var set: Set = undefined;
++    inline for (.{ q.Mode.mxfp8, q.Mode.bf16 }, 0..) |mode, mi| {
++        const sm = q.sharedBytes(mode, 48);
++        inline for (.{ false, true }, 0..) |wide, oi| {
++            inline for (.{ .{ false, false }, .{ true, false }, .{ false, true } }, 0..) |cf, ci| {
++                const f = l.mod.function(symbol(mode, cf[0], cf[1], wide)) catch return;
++                f.allowDynamicShared(sm) catch return;
++                set[mi][oi][ci] = f;
++            }
++        }
++    }
++    l.bm48 = set;
++}
++
++pub fn pick(set: Set, hm: usize, out: q.Out, cluster: bool, fs: bool) Function {
++    const ci: usize = if (fs) 2 else @intFromBool(cluster);
++    return set[hm][@backingInt(out)][ci];
++}
++
++test "bm48 symbols and shared bytes match qmmf.cu Tile<MODE, 48, 64, 1, 4, 4>" {
++    const t = std.testing;
++    try t.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi48ELi64ELi1ELi4ELi4ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, false, false, false));
++    try t.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi48ELi64ELi1ELi4ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, false, true, true));
++    try t.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi48ELi64ELi1ELi4ELi4ELb1ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, true, false, true));
++    try t.expectEqual(@as(u32, 41472), q.sharedBytes(.mxfp8, 48));
++    try t.expectEqual(@as(u32, 57344), q.sharedBytes(.bf16, 48));
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 52fee2570..3ba999d41 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -82,6 +82,8 @@ pub const Kernels = struct {
+     router: cuda.grouped.Router,
+     moe: cuda.experts.RowsExperts,
+     lane: cuda.Function,
++    lane32: ?cuda.Function = null,
++    lane48: ?cuda.Function = null,
+     /// The prompt tiles that keep #952's bits (cuda_tile_kernels.zig).
+     tiles: tk.TileKernels,
+     /// qmmf's lane, BF16 projections from qmmf.prompt_rows rows on its 128-row tile (TF_FLASHNEXT_PROMPT_BF16=0: off).
+@@ -153,6 +155,20 @@ pub const Kernels = struct {
+         errdefer k.batch.unload();
+         k.lane = try k.qmm.function(cubin_qmm);
+         try k.lane.allowDynamicShared(qmm_smem);
++        k.lane32 = null;
++        k.lane48 = null;
++        const head2_tile = if (std.c.getenv("TF_THOR_HEAD2_TILE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++        if (head2_tile) {
++            const ct = @import("cuda_tiles.zig");
++            if (k.qmm.function(ct.cubin_qmm32)) |fn32| {
++                if (k.qmm.function(ct.cubin_qmm48)) |fn48| {
++                    fn32.allowDynamicShared(ct.qmm32_smem) catch {};
++                    fn48.allowDynamicShared(ct.qmm48_smem) catch {};
++                    k.lane32 = fn32;
++                    k.lane48 = fn48;
++                } else |_| {}
++            } else |_| {}
++        }
+         k.tiles = try tk.TileKernels.load(d);
+         errdefer k.tiles.unload();
+         k.router = try cuda.grouped.Router.resolve(k.experts);
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 8c995b0a6..23ed4343b 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -28,17 +28,10 @@ const Q4 = wt.Q4;
+ const HcW = wt.HcW;
+ 
+ pub const Sampling = lanes.sampling.Sampling;
+-
+-/// Drafts an MTP chain holds at most beside its pending token.
+ pub const max_chain: usize = 15;
+-/// Preserve the existing recipe unless an explicit depth is selected.
+ pub const default_depth: usize = 6;
+-/// A greedy stream's chain at most (TF_FLASHNEXT_DRAFTS_GREEDY): greedy drafts land more often, so a deeper chain pays.
+ pub const default_depth_greedy: usize = 8;
+-
+-/// A drafted stream's first token is sent before its first drafts are asked (core/lanes/open_first.zig).
+ pub fn firstEarly() bool {
+-    // the startup check refused every malformed value already, so a plain default stands here
+     return @import("sys").environment.read(bool, "TF_FLASHNEXT_FIRST_EARLY", true) catch true;
+ }
+ 
+@@ -49,13 +42,17 @@ pub fn depthFor(sm: ?Sampling, depth: usize, greedy: usize) usize {
+ /// The chain's stop rule (Stop): the running product of the drafts' probabilities at 0.4; 0.6 per draft before it.
+ pub const default_confidence: f64 = -0.4;
+ 
+-/// TF_FLASHNEXT_CONFIDENCE c > 0: a later draft only at or above c; c < 0: while p1 * ... * pj >= -c; 0: every draft.
++/// Optional per-draft minimum probability (TF_THOR_MTP_DRAFT_MIN, default 0 = off) paired with running product.
++pub fn draftMin() f64 {
++    const raw = std.c.getenv("TF_THOR_MTP_DRAFT_MIN") orelse return 0.0;
++    return std.fmt.parseFloat(f64, std.mem.span(raw)) catch 0.0;
++}
+ pub const Stop = struct {
+     c: f64,
++    draft_min: f64 = 0.0,
+     product: f64 = 1.0,
+-
+-    /// Whether draft j (0-based) with probability `p` is proposed, and whether the chain may go on.
+     pub fn take(s: *Stop, j: usize, p: f64) struct { propose: bool, more: bool } {
++        if (s.draft_min > 0 and p < s.draft_min) return .{ .propose = j == 0, .more = false };
+         if (s.c > 0) {
+             const low = p < s.c;
+             if (low and j > 0) return .{ .propose = false, .more = false };
+@@ -63,7 +60,6 @@ pub const Stop = struct {
+         }
+         if (s.c < 0) {
+             s.product *= p;
+-            // below the line it ends the chain: no later product can reach it again
+             if (s.product < -s.c) return .{ .propose = j == 0, .more = false };
+         }
+         return .{ .propose = true, .more = true };
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 24c0bcad1..a5faecea7 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -224,7 +224,7 @@ pub fn Ops(comptime Tri: type) type {
+         pub fn draft(o: Self, d: *Draft, next: []const u32, rows: u64, position: u64, count: usize, sm: ?Sampling, confidence: f64, out: *Chain) !void {
+             out.n = 0;
+             try o.absorb(d, next, rows, count > 0);
+-            var stop: mtp.Stop = .{ .c = confidence };
++            var stop: mtp.Stop = .{ .c = confidence, .draft_min = mtp.draftMin() };
+             var j: usize = 0;
+             while (j < @min(count, max_chain)) : (j += 1) {
+                 const got = try o.pick(d, position + j, sm);
+@@ -537,7 +537,7 @@ pub fn draftMany(o: anytype, ds: []const *Draft, nexts: []const []const u32, row
+         n_act += 1;
+     };
+     var stops: [max_lanes]mtp.Stop = undefined;
+-    for (stops[0..ds.len], confidences) |*st, c| st.* = .{ .c = c };
++    for (stops[0..ds.len], confidences) |*st, c| st.* = .{ .c = c, .draft_min = mtp.draftMin() };
+     var j: usize = 0;
+     var best_host: [max_lanes * 4]f32 = undefined;
+     var step_ds: [max_lanes]*Draft = undefined;
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index a650113f3..5a8f36387 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -142,7 +142,7 @@ pub const Engine = struct {
+         if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
+         const busy = try chunkRows();
+         const chunk = try chunks.soloRowsDefault(busy, if (world == 1) @import("cuda_thor_lane.zig").defaultChunk(@intCast(try driver.capability(0))) else null);
+-        const fuse_split_n = @import("fused_split.zig").columns(try @import("fused_split.zig").on());
++        const fuse_split_n = @import("fused_split.zig").columns(try @import("fused_split.zig").onFor(@intCast(try driver.capability(0))));
+         if (fuse_split_n != 0) std.log.info("flashnext: TF_FLASHNEXT_FUSED_SPLIT=1: split-K lane calls of {d} columns or more run on the fused form", .{fuse_split_n});
+         const e = try gpa.create(Engine);
+         errdefer gpa.destroy(e);
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index bd5171946..dd62a4688 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -16,8 +16,12 @@ const Q4 = wt.Q4;
+ const HcW = wt.HcW;
+ const Kernels = parts.Kernels;
+ const Scratch = parts.Scratch;
+-/// qmm.cu's 16 x 64 lane tile's shared bytes.
++/// qmm.cu's 16/32/48 x 64 lane tiles' shared bytes (bit-identical; avoids 2-3x DRAM passes on head2 at M=17..48).
+ const qmm_smem: u32 = 9472;
++pub const cubin_qmm32: [:0]const u8 = "_ZN6tf_qmm10qmm_kernelILi32ELi32ELi64ELi1ELi4ELi4ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfPKjS3_S3_PvPfiiiiiii";
++pub const cubin_qmm48: [:0]const u8 = "_ZN6tf_qmm10qmm_kernelILi32ELi48ELi64ELi1ELi4ELi4ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfPKjS3_S3_PvPfiiiiiii";
++pub const qmm32_smem: u32 = 13824;
++pub const qmm48_smem: u32 = 18176;
+ 
+ fn cint(v: usize) c_int {
+     return @intCast(v);
+@@ -45,16 +49,19 @@ pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, ou
+         try stream.d.check(stream.d.api.cuMemsetD8Async(part + bytes, 0, bytes, stream.handle), "cuMemsetD8Async");
+         return 2;
+     }
+-    // from 64 rows the prompt tile (flashnext_fact.cu), bit for bit the 16-row lane tile
+-    const big = m >= 64;
+-    const bm: usize = if (big) 64 else 16;
++    // from 64 rows (or 49..63 when wide decode tiles are on) the prompt tile (flashnext_fact.cu), bit-exact to qmm.cu
++    const wide_dec = sk == 1 and k.lane32 != null and k.lane48 != null;
++    const big = m >= 64 or (wide_dec and m > 48);
++    const use48 = !big and wide_dec and m > 32;
++    const use32 = !big and wide_dec and !use48 and m > 16;
++    const bm: usize = if (big) 64 else if (use48) 48 else if (use32) 32 else 16;
+     const bn: usize = if (big) 128 else 64;
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, xs, w.w.ptr, w.s.ptr, w.b.ptr, out, part }) |v| a.add(v);
+     for ([_]usize{ m, w.n, w.k, sk, (w.n + 127) / 128 * 128, w.k, sweepOf(m, bm, w.k) }) |v| a.add(cint(v));
+     const fold = big and sk > 1;
+-    const f = if (fold) k.tiles.fact_fold else if (big) k.tiles.fact else k.lane;
+-    const shared: u32 = if (big) tk.fact_smem else qmm_smem;
++    const f = if (fold) k.tiles.fact_fold else if (big) k.tiles.fact else if (use48) k.lane48.? else if (use32) k.lane32.? else k.lane;
++    const shared: u32 = if (big) tk.fact_smem else if (use48) qmm48_smem else if (use32) qmm32_smem else qmm_smem;
+     const z: usize = if (fold) 1 else sk;
+     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(m, bm) * cdiv(w.n, bn)), .z = @intCast(z) }, .block = .{ .x = if (big) 256 else 128 }, .shared = shared }, stream, &a);
+     return z;
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 7304911d2..a1a90c95e 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -264,7 +264,8 @@ pub fn Cache(comptime K: type) type {
+                 c.updates += 1;
+                 return h.exec.launchOn(stream);
+             }
+-            if (c.map.count() >= max_graphs or c.seen.count() >= 4 * max_graphs) c.clear(gpa);
++            const limit: usize = if (K == HeadManyKey) 512 else max_graphs;
++            if (c.map.count() >= limit) c.clear(gpa) else if (c.seen.count() >= 4 * limit) c.seen.clearRetainingCapacity();
+             if (!c.seen.contains(slot)) {
+                 try c.seen.put(gpa, slot, {});
+                 return pass.run();
+diff --git a/zig/src/families/flashnext/fused_split.zig b/zig/src/families/flashnext/fused_split.zig
+index d95ed001b..c249879b8 100644
+--- a/zig/src/families/flashnext/fused_split.zig
++++ b/zig/src/families/flashnext/fused_split.zig
+@@ -16,8 +16,16 @@ pub fn on() !bool {
+     return environment.read(bool, name, false);
+ }
+ 
+-/// The Flash Next CUDA lane's threshold: min_columns when on, 0 (never) when off.
++/// On cc 11.0 (20 SMs, where sk=8 clusters leave 4/20 SMs idle), default fused split-K on unless TF_FLASHNEXT_FUSED_SPLIT=0.
++pub fn onFor(capability: u32) !bool {
++    return environment.read(bool, name, capability == 110);
++}
++
++/// The Flash Next CUDA lane's threshold: min_columns when on (or TF_THOR_FUSED_SPLIT_N if set), 0 (never) when off.
+ pub fn columns(enabled: bool) usize {
++    if (std.c.getenv("TF_THOR_FUSED_SPLIT_N")) |raw| {
++        if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |n| return n else |_| {}
++    }
+     return if (enabled) min_columns else 0;
+ }
+ 
+-- 
+2.53.0.windows.3
+

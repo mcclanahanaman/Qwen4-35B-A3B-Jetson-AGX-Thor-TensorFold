@@ -1,0 +1,8 @@
+thor-qwen4-35b-tensorfold
+A dual-shape recipe, sm_110a kernel patch set, and deployment scripts for serving Qwen4-35B-A3B (NVFP4) — with optional MTP or RadixArk DFlash2 speculative decoding, 262k context, prompt caching, xgrammar structured tool calling, and vision — on NVIDIA Jetson AGX Thor.
+
+The patches in patches/ modify TensorFold (https://github.com/ashhart/TensorFold, Apache-2.0, Copyright 2026 TensorFold contributors) at upstream release v1.3.8 (commit fb00ac31e). TensorFold's own NOTICE is reproduced in NOTICE-TensorFold and its third-party notices in THIRD_PARTY_NOTICES.md.
+
+The Flash Next DFlash2 drafter bridge (fn_tap_rows, tap ring management, and generic Qwen3.5 DraftOf host adapter) is adapted from drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark (https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark, Apache-2.0) and integrated into dual-shape sm_110a Flash Next.
+
+This repository is an independent community recipe and is not affiliated with or endorsed by the TensorFold project, the Qwen team, RadixArk, or NVIDIA. No model weights are distributed here.

@@ -1,0 +1,393 @@
+From e35ca44d098fb9ffac23cf29160fdaeddbecc8b2 Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:23:26 -0500
+Subject: [PATCH 06/17] flashnext(thor): bit-exact sm_110a unpack_mxfp8 + TMA
+ hc_upmix + lean prefill defaults [UPSTREAM-CANDIDATE / BIT-EXACT]
+
+Phase 3 Commit 6 (#4888-compliant, 0 spills, OVER_600=0, 0 bit diffs vs Commit 5):
+- thor_lane.cu (sm_110a): native cvt.rn.bf16x2.e4m3x2 (F2FP.BF16.E4M3) + mul.rn.bf16x2 +
+  4-shuffle warp transpose -> coalesced STG.E.128 (ldexpf fallback for e<10 or e>246, FTZ-safe).
+  0 bit diffs across all 65,536 (code,scale) pairs + n=259 tail; 172 -> 234-240 GB/s (95% DRAM);
+  32k prefill nsys: 267.7 -> 71.75 ms (3.73x faster).
+- thor_hc.cu + cuda_thor_hc.zig: tf_thor_hc_upmix loader warp TMA-fetches H streams 0..3 into
+  freed stage SMEM overlapped with kb=4 MMA, mix warps read 128B-swizzled H and coalesce MIXED
+  via bar.sync 1,256 + STG.E.128 (REG:74 STACK:0 LOCAL:0, 2 CTAs/SM preserved). 0 bit diffs on
+  MIXED & XSM across M=256,777,7680,8192; 32k prefill nsys: 994 -> 788.1 ms (-206 ms).
+- cuda_mtp*.zig: default TF_FLASHNEXT_PREFILL_MTP_LEAN=1 on cc 11.0 (kill switch =0; -190 ms).
+- cuda_batch_kernels.zig: default fact_rows=256 on cc 11.0 (kill switch TF_FLASHNEXT_FACT_ROWS=64).
+- cuda_lanes_draft.zig: TF_THOR_GREEDY_ROW_BUDGET adaptive concurrent greedy depth cap.
+
+Verified live on AGX Thor (p3-prefill-dominance-r2): 0 greedy hash diffs (C1/C4/C5/8k/32k),
+C1 103.64 tok/s (+4.8% vs Prod), C5 cold 194.53 tok/s (+6.0 vs Phase 2B).
+---
+ zig/build/cuda_kernels.zig                    |  2 +-
+ zig/kernels/cuda/thor_hc.cu                   | 65 +++++++++++------
+ zig/kernels/cuda/thor_lane.cu                 | 72 ++++++++++++++++---
+ .../families/flashnext/cuda_batch_kernels.zig |  1 +
+ .../families/flashnext/cuda_lanes_draft.zig   | 13 +++-
+ zig/src/families/flashnext/cuda_mtp.zig       |  7 +-
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |  4 +-
+ zig/src/families/flashnext/cuda_thor_hc.zig   |  5 +-
+ 8 files changed, 132 insertions(+), 37 deletions(-)
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 151e553e8..30ad13284 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -123,7 +123,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "ck_lane", .flags = &.{"-O3"} }, // nvfp4/lane4.cu's A8: FP8 rows times FP8 weights (checkpoint math)
+     .{ .name = "ck_experts", .flags = &.{"-O3"}, .arch_specific = true }, // ours: NVFP4 x NVFP4 experts (sm_121a)
+     .{ .name = "thor_experts", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: W4A16 NVFP4 experts on tcgen05 (sm_110a)
+-    .{ .name = "thor_lane", .flags = &.{"-O3"}, .min_sm = 110 }, // ours: MXFP8/BF16 lane weight unpack for Thor prompt GEMMs
++    .{ .name = "thor_lane", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: MXFP8/BF16 lane weight unpack (sm_110a F2FP)
+     .{ .name = "thor_gdn", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: prompt DeltaNet chunked delta rule on tcgen05 (sm_110a)
+     .{ .name = "thor_hc", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: prompt hyper-connection read-out on tcgen05 (sm_110a)
+     .{ .name = "thor_select", .flags = &.{"-O3"}, .min_sm = 110 }, // ours: prompt QSA block selection radix select (bit-exact)
+diff --git a/zig/kernels/cuda/thor_hc.cu b/zig/kernels/cuda/thor_hc.cu
+index 45f787ed1..85b14f8e1 100644
+--- a/zig/kernels/cuda/thor_hc.cu
++++ b/zig/kernels/cuda/thor_hc.cu
+@@ -50,8 +50,10 @@ static_assert(D_STG % 1024 == 0, "a stage's raw h box at a 1,024-byte boundary")
+ constexpr int DB = 64, UKB = LOW / BK, NDT = D / DB;            // up: 64 dims a CTA, 5 K blocks, 40 dim tiles
+ constexpr int U_A = 0, U_B = BM * BK * 2, U_STG = U_B + S * DB * BK * 2;  // 49,152 bytes a stage
+ constexpr int U_STAGES = 2, U_BAR = U_STAGES * U_STG;
+-constexpr int U_SMEM = U_BAR + 5 * 8 + 8;                       // 4 stage barriers, the accumulator's, the TMEM slot
+-constexpr int U_THREADS = 320;                                  // mix 0-7, load 8, MMA 9
++constexpr int U_HBOX = BM * DB * 2;                                       // 16 KiB per-stream H box (1024B aligned)
++constexpr int U_MX = 2 * U_HBOX;                                          // 32 KiB: MIXED SMEM tile (disjoint from H!)
++constexpr int U_SMEM = U_BAR + 7 * 8 + 8;                                 // 4 stage + accf + 2 hready barriers, TMEM slot
++constexpr int U_THREADS = 320;                                            // mix 0-7, load 8, MMA 9
+ constexpr int ACT_BLK = BM * BK * 2;                            // a tiled act block (16 KiB)
+ constexpr int U_TILE = S * DB * BK * 2;                         // a pre-tiled up block: 4 streams' 64 x 64 (32 KiB)
+ constexpr int DOWN_TILES = 2 * NKB, UP_TILES = NDT * UKB;       // 320 x 22,528 and 200 x 32,768 bytes
+@@ -370,22 +372,24 @@ extern "C" __global__ void __launch_bounds__(D_THREADS, 1)
+ 
+ // The four streams' up projections of act and the mix: mixed [M][D] bf16 and its 32-column sums XSM [M][D / 32].
+ // Grid: a CTA a (128-row tile, 64-dim tile), dim tiles of a row tile adjacent; two CTAs a multiprocessor. RINV holds
+-// each row's four 1 / rms values (tf_thor_hc_down's rinv_of).
++// each row's four 1 / rms values (tf_thor_hc_down's rinv_of). Loader warp TMA-fetches H's 4 streams into freed stage
++// SMEM (s=0,1 overlapped with kb=4 MMA, s=2,3 right after); mix warps read bank-free swizzled H and coalesce MIXED.
+ extern "C" __global__ void __launch_bounds__(U_THREADS, 2)
+-    tf_thor_hc_upmix(const uint4* __restrict__ ACT, const uint4* __restrict__ WT, const __nv_bfloat16* __restrict__ H,
++    tf_thor_hc_upmix(const uint4* __restrict__ ACT, const uint4* __restrict__ WT,
+                      const float4* __restrict__ RINV, const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+-                     float* __restrict__ XSM, int M) {
++                     float* __restrict__ XSM, int M, const __grid_constant__ CUtensorMap tmh) {
+ #if TF_TH_TC
+   extern __shared__ __align__(1024) unsigned char sm[];
+   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+   const int rt = blockIdx.x / NDT, jt = blockIdx.x % NDT, m0 = rt * BM;
+   const uint32_t base = su32(sm);
+-  const uint32_t full = base + U_BAR, empty = full + 8 * U_STAGES, accf = empty + 8 * U_STAGES;
+-  uint32_t* slot = reinterpret_cast<uint32_t*>(sm + U_BAR + 5 * 8);
++  const uint32_t full = base + U_BAR, empty = full + 8 * U_STAGES, accf = empty + 8 * U_STAGES, hready = accf + 8;
++  uint32_t* slot = reinterpret_cast<uint32_t*>(sm + U_BAR + 7 * 8);
+   if (tid == 0) {
+     for (int i = 0; i < U_STAGES; ++i) {
+       bar_init(full + 8 * i, 1);
+       bar_init(empty + 8 * i, 1);
++      bar_init(hready + 8 * i, 1);
+     }
+     bar_init(accf, 1);
+     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+@@ -395,8 +399,8 @@ extern "C" __global__ void __launch_bounds__(U_THREADS, 2)
+   __syncthreads();
+   tc_after();
+   const uint32_t tm = *slot;
+-  if (warp == 8) {  // loader: act's block and the four streams' weight blocks a K step
+-    if (lane == 0)
++  if (warp == 8) {  // loader: act+weight blocks for kb=0..4, then TMA 2D H boxes into freed stage SMEM
++    if (lane == 0) {
+       for (int kb = 0; kb < UKB; ++kb) {
+         const int st = kb % U_STAGES;
+         bar_wait(empty + 8 * st, ((kb / U_STAGES) & 1) ^ 1);
+@@ -405,6 +409,17 @@ extern "C" __global__ void __launch_bounds__(U_THREADS, 2)
+         bulk_g2s(stg + U_A, ACT + (long long)(rt * UKB + kb) * (ACT_BLK / 16), ACT_BLK, full + 8 * st);
+         bulk_g2s(stg + U_B, WT + (long long)(jt * UKB + kb) * (U_TILE / 16), U_TILE, full + 8 * st);
+       }
++      // stage 1 last used at kb=3 (parity 1): fetch H streams 0,1 into stage 1 overlapped with kb=4 MMA!
++      bar_wait(empty + 8 * 1, 1);
++      bar_expect(hready + 0, 2 * U_HBOX);
++      tma2d(base + U_STG + 0 * U_HBOX, &tmh, 0 * D + jt * DB, m0, hready + 0);
++      tma2d(base + U_STG + 1 * U_HBOX, &tmh, 1 * D + jt * DB, m0, hready + 0);
++      // stage 0 last used at kb=4 (parity 0): fetch H streams 2,3 into stage 0[0..32KiB] (MIXED uses 32..48KiB)
++      bar_wait(empty + 8 * 0, 0);
++      bar_expect(hready + 8, 2 * U_HBOX);
++      tma2d(base + 0 * U_HBOX, &tmh, 2 * D + jt * DB, m0, hready + 8);
++      tma2d(base + 1 * U_HBOX, &tmh, 3 * D + jt * DB, m0, hready + 8);
++    }
+   } else if (warp == 9) {  // MMAs: stream s on columns 64 s .. 64 s + 63, K ascending
+     const uint32_t idesc = idesc_bf16(DB);
+     for (int kb = 0; kb < UKB; ++kb) {
+@@ -427,24 +442,26 @@ extern "C" __global__ void __launch_bounds__(U_THREADS, 2)
+     const float4 ri4 = ok ? RINV[row] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+     const float ri[4] = {ri4.x, ri4.y, ri4.z, ri4.w};
+     const uint32_t tl = tm + ((uint32_t)(q * 32) << 16) + 32 * g;
++    unsigned char* const mx_row = sm + U_MX + r * 128;
+     bar_wait(accf, 0);
+     tc_after();
+     float xs = 0.0f;
+     for (int half = 0; half < 2; ++half) {
+       const int d = d0 + 16 * half;
++      const int c0 = 2 * (2 * g + half), c1 = c0 + 1;
++      const int sw0 = (c0 ^ (r & 7)) << 4, sw1 = (c1 ^ (r & 7)) << 4;
+       float tot[16];
+ #pragma unroll
+       for (int i = 0; i < 16; ++i) tot[i] = 0.0f;
+ #pragma unroll
+       for (int s = 0; s < S; ++s) {
++        if (half == 0 && s == 0) bar_wait(hready + 0, 0);
++        if (half == 0 && s == 2) bar_wait(hready + 8, 0);
+         uint32_t a[16];
+         ld16(tl + s * DB + 16 * half, a);
+-        uint4 hv[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+-        if (ok) {
+-          const uint4* hp = reinterpret_cast<const uint4*>(H + (long long)row * W + s * D + d);
+-          hv[0] = hp[0];
+-          hv[1] = hp[1];
+-        }
++        const unsigned char* h_row = sm + (s < 2 ? U_STG + s * U_HBOX : (s - 2) * U_HBOX) + r * 128;
++        const uint4 hv[2] = {*reinterpret_cast<const uint4*>(h_row + sw0),
++                             *reinterpret_cast<const uint4*>(h_row + sw1)};
+         const float4* sc = reinterpret_cast<const float4*>(SCALE + s * D + d);
+ #pragma unroll
+         for (int i = 0; i < 16; ++i) {
+@@ -463,13 +480,21 @@ extern "C" __global__ void __launch_bounds__(U_THREADS, 2)
+         m[i] = rbf(__fdiv_rn(tot[i], (float)S));
+         xs = __fadd_rn(xs, m[i]);
+       }
+-      if (ok) {
+-        uint4* out = reinterpret_cast<uint4*>(MIXED + (long long)row * D + d);
+-        out[0] = make_uint4(pack(m[0], m[1]), pack(m[2], m[3]), pack(m[4], m[5]), pack(m[6], m[7]));
+-        out[1] = make_uint4(pack(m[8], m[9]), pack(m[10], m[11]), pack(m[12], m[13]), pack(m[14], m[15]));
+-      }
++      *reinterpret_cast<uint4*>(mx_row + sw0) = make_uint4(pack(m[0], m[1]), pack(m[2], m[3]), pack(m[4], m[5]), pack(m[6], m[7]));
++      *reinterpret_cast<uint4*>(mx_row + sw1) = make_uint4(pack(m[8], m[9]), pack(m[10], m[11]), pack(m[12], m[13]), pack(m[14], m[15]));
+     }
+     if (ok) XSM[(long long)row * (D / 32) + d0 / 32] = xs;
++    // Coalesced 128B-line write of MIXED [128 rows x 64 bf16] from SMEM across the 8 mix warps (256 threads).
++    asm volatile("bar.sync 1, 256;\n" ::: "memory");
++    const int cc = tid & 7, r0 = tid >> 3;
++#pragma unroll
++    for (int step = 0; step < 4; ++step) {
++      const int rr = r0 + step * 32;
++      if (m0 + rr < M) {
++        const uint4 v = *reinterpret_cast<const uint4*>(sm + U_MX + rr * 128 + ((cc ^ (rr & 7)) << 4));
++        *reinterpret_cast<uint4*>(MIXED + (long long)(m0 + rr) * D + jt * DB + cc * 8) = v;
++      }
++    }
+   }
+   tc_before();
+   __syncthreads();
+diff --git a/zig/kernels/cuda/thor_lane.cu b/zig/kernels/cuda/thor_lane.cu
+index 9574d6e8f..8adbdfca6 100644
+--- a/zig/kernels/cuda/thor_lane.cu
++++ b/zig/kernels/cuda/thor_lane.cu
+@@ -1,11 +1,20 @@
+-// Thor (sm_110) prompt-row dense lane: the lane matmul's packed weights (qmmf.zig's MXFP8 and BF16 modes) back to
++// Thor (sm_110a) prompt-row dense lane: the lane matmul's packed weights (qmmf.zig's MXFP8 and BF16 modes) back to
+ // row-major bf16 [n, k], exactly, so prompt passes multiply them on cuBLASLt's tcgen05 kernels (thor_lane.zig).
+ // MXFP8: an e4m3 code times its UE8M0 group-32 scale (a power of two) has at most four significant bits, so the bf16
+-// value is the exact product. BF16: the packed words are the checkpoint's own bits, only moved.
++// value is the exact product. On sm_110a: native hardware cvt.rn.bf16x2.e4m3x2 + mul.rn.bf16x2 + 4-shuffle warp
++// transpose -> one coalesced 128-bit store per thread (8 consecutive threads = 128-byte cache line).
++// BF16: the packed words are the checkpoint's own bits, only moved.
+ 
+ #include <cuda_bf16.h>
+ #include <stdint.h>
+ 
++#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
++    defined(__CUDA_ARCH_FEAT_SM110_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
++#define TF_TL_F2FP 1
++#else
++#define TF_TL_F2FP 0
++#endif
++
+ namespace thor_lane {
+ 
+ constexpr int G = 64;  // qmmf.group: inputs a packed k tile holds
+@@ -28,6 +37,23 @@ __device__ __forceinline__ float mx(uint32_t code, uint32_t e) {
+     return (code & 0x80u) ? -v : v;
+ }
+ 
++#if TF_TL_F2FP
++__device__ __forceinline__ void e4m3_to_bf16x2_pair(uint32_t word, uint32_t& p0, uint32_t& p1) {
++    asm("{\n\t.reg .b16 lo, hi;\n\tmov.b32 {lo, hi}, %2;\n\t"
++        "cvt.rn.bf16x2.e4m3x2 %0, lo;\n\tcvt.rn.bf16x2.e4m3x2 %1, hi;\n\t}"
++        : "=r"(p0), "=r"(p1) : "r"(word));
++}
++
++__device__ __forceinline__ uint32_t scale_bf16x2_slow(uint32_t bf2, uint32_t e) {
++    if (e == 255u) return 0x7fc07fc0u;
++    const int sh = static_cast<int>(e) - 127;
++    const float a = ldexpf(__uint_as_float(bf2 << 16), sh);
++    const float b = ldexpf(__uint_as_float(bf2 & 0xFFFF0000u), sh);
++    return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(a))) |
++           (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
++}
++#endif
++
+ }  // namespace thor_lane
+ 
+ // codes [npad/64][k/64][8][32][2][8] (fp8.packCodes), scales [npad/64][k/64][64][2] (mxfp8.packScales) -> out [n, k].
+@@ -39,22 +65,50 @@ extern "C" __global__ void __launch_bounds__(256) tf_thor_lane_unpack_mxfp8(cons
+     using namespace thor_lane;
+     const int kg = k / G;
+     for (long long r = blockIdx.x * (long long)blockDim.x + threadIdx.x; r < runs; r += (long long)gridDim.x * blockDim.x) {
+-        const int h = static_cast<int>(r % 2);
+-        const int lane = static_cast<int>((r / 2) % 32);
+-        const int a = static_cast<int>((r / 64) % 8);
+-        const long long tg = r / 512;  // t * kg + g
++        const int h = static_cast<int>(r & 1);
++        const int lane = static_cast<int>((r >> 1) & 31);
++        const int a = static_cast<int>((r >> 6) & 7);
++        const long long tg = r >> 9;  // t * kg + g
+         const int g = static_cast<int>(tg % kg);
+         const long long t = tg / kg;
+-        const long long row = t * 64 + a * 8 + lane / 4;
+-        if (row >= n) continue;
++        const long long row = t * 64 + a * 8 + (lane >> 2);
+         const uint2 w = reinterpret_cast<const uint2*>(codes)[r];
+-        const uint32_t e = scales[((tg * 64) + (row % 64)) * 2 + h];
++        const uint32_t e = scales[((tg * 64) + (row & 63)) * 2 + h];
++#if TF_TL_F2FP
++        uint32_t r0, r1, r2, r3;
++        e4m3_to_bf16x2_pair(w.x, r0, r1);
++        e4m3_to_bf16x2_pair(w.y, r2, r3);
++        if (e >= 10u && e <= 246u) {
++            const uint32_t sc2 = (e << 7) | (e << 23);
++            asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(r0) : "r"(sc2));
++            asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(r1) : "r"(sc2));
++            asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(r2) : "r"(sc2));
++            asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(r3) : "r"(sc2));
++        } else {
++            r0 = scale_bf16x2_slow(r0, e);
++            r1 = scale_bf16x2_slow(r1, e);
++            r2 = scale_bf16x2_slow(r2, e);
++            r3 = scale_bf16x2_slow(r3, e);
++        }
++        // 4x4 transpose across q = lane & 3 (all 32 warp lanes stay active until store; codes/scales are npad-padded).
++        const int q = lane & 3;
++        const unsigned mask = 0xffffffffu;
++        const uint32_t u0 = __shfl_xor_sync(mask, (q & 1) ? r0 : r1, 2);
++        const uint32_t u2 = __shfl_xor_sync(mask, (q & 1) ? r2 : r3, 2);
++        if (q & 1) { r0 = u0; r2 = u2; } else { r1 = u0; r3 = u2; }
++        const uint32_t v0 = __shfl_xor_sync(mask, (q & 2) ? r0 : r2, 4);
++        const uint32_t v1 = __shfl_xor_sync(mask, (q & 2) ? r1 : r3, 4);
++        if (q & 2) { r0 = v0; r1 = v1; } else { r2 = v0; r3 = v1; }
++        if (row < n) *reinterpret_cast<uint4*>(out + row * k + g * G + h * 32 + q * 8) = make_uint4(r0, r1, r2, r3);
++#else
++        if (row >= n) continue;
+         __nv_bfloat16* o = out + row * k + g * G + h * 32;
+ #pragma unroll
+         for (int b = 0; b < 8; ++b) {
+             const uint32_t byte = ((b < 4 ? w.x : w.y) >> (8 * (b % 4))) & 0xFFu;
+             o[kin(lane, b)] = __float2bfloat16_rn(mx(byte, e));
+         }
++#endif
+     }
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index c09fd901c..b7228c943 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -176,6 +176,7 @@ pub const Kernels = struct {
+         k.router = try cuda.grouped.Router.resolve(k.experts);
+         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
+         const cur_cap = try d.currentCapability();
++        if (cur_cap == 110 and std.c.getenv("TF_FLASHNEXT_FACT_ROWS") == null) k.forms.fact_rows = 256;
+         k.hc_fuse_min = if (cur_cap == 110 and (if (std.c.getenv("TF_THOR_HC_FUSE_DEC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true)) 1 else 64;
+         k.native_lane = try cuda.qmmf.Lane.load(d, cur_cap / 10); // the current device: its tiles
+         errdefer k.native_lane.unload();
+diff --git a/zig/src/families/flashnext/cuda_lanes_draft.zig b/zig/src/families/flashnext/cuda_lanes_draft.zig
+index c6bdd8287..c8ed3efdf 100644
+--- a/zig/src/families/flashnext/cuda_lanes_draft.zig
++++ b/zig/src/families/flashnext/cuda_lanes_draft.zig
+@@ -25,11 +25,22 @@ const max_hist = 17;
+ pub const Rule = struct { greedy: usize, greedy_stop: f64 };
+ 
+ pub fn rule(self: anytype, width: usize) Rule {
+-    const greedy = if (width <= wideStreams()) self.depth_greedy else @min(self.depth_greedy, mtp.default_depth);
++    var greedy = if (width <= wideStreams()) self.depth_greedy else @min(self.depth_greedy, mtp.default_depth);
++    if (width >= 2) if (greedyRowBudget()) |budget| {
++        const cap = @max(@as(usize, 1), budget / width -| 1);
++        greedy = @min(greedy, cap);
++    };
+     const stop = self.confidence;
+     return .{ .greedy = greedy, .greedy_stop = stop };
+ }
+ 
++/// Optional verify-row budget across concurrent greedy streams (TF_THOR_GREEDY_ROW_BUDGET, e.g. 40 or 48 to fit BM=48).
++fn greedyRowBudget() ?usize {
++    const raw = std.c.getenv("TF_THOR_GREEDY_ROW_BUDGET") orelse return null;
++    const v = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return null;
++    return if (v >= 2) v else null;
++}
++
+ /// A chain's stop rule: a greedy stream's from the round, a sampled stream's always the engine's.
+ pub fn stopFor(self: anytype, r: Rule, sm: ?mtp.Sampling) f64 {
+     return if (mtp.isSampled(sm)) self.confidence else r.greedy_stop;
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 23ed4343b..dc59f46b7 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -136,10 +136,13 @@ pub const fc_sk: usize = 4;
+ /// Head rows one launch takes at most (a prompt's rows go through in pieces).
+ pub const piece_rows: usize = 256;
+ 
+-/// Whether prefill retains only the head's caches and skips unread proposals (default off).
++/// Whether prefill retains only the head's caches and skips unread proposals (default on cc 11.0, else off).
+ pub fn prefillLean() bool {
++    return prefillLeanDefault(false);
++}
++pub fn prefillLeanDefault(default: bool) bool {
+     // the startup check refused every malformed value already, so a plain default stands here
+-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_PREFILL_MTP_LEAN", false) catch false;
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_PREFILL_MTP_LEAN", default) catch default;
+ }
+ /// Normed-stream partial sums a row (cuda_batch.zig's pss_n).
+ pub const pss_n = (dims / 256) * streams;
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index a5faecea7..1099ba4dd 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -153,9 +153,9 @@ pub fn Ops(comptime Tri: type) type {
+             }
+         }
+ 
+-        /// A prompt head: scores and the last proposal row are unread; the opt-in keeps only its caches.
++        /// A prompt head: scores and the last proposal row are unread; on cc 11.0 defaults on (TF_FLASHNEXT_PREFILL_MTP_LEAN=0 off).
+         fn forwardPrefill(o: Self, d: *Draft, next: []const u32, rows: u64) !void {
+-            return o.forwardHeadImpl(d, next, rows, false, mtp.prefillLean());
++            return o.forwardHeadImpl(d, next, rows, false, mtp.prefillLeanDefault(o.e.batch_k.thor != null));
+         }
+         /// The head over `next.len` rows of streams `rows`: cache at d.len, last row in d.out, scores in d.dlogits.
+         pub fn forwardHead(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool) !void {
+diff --git a/zig/src/families/flashnext/cuda_thor_hc.zig b/zig/src/families/flashnext/cuda_thor_hc.zig
+index 66968a15a..5fb56bb6e 100644
+--- a/zig/src/families/flashnext/cuda_thor_hc.zig
++++ b/zig/src/families/flashnext/cuda_thor_hc.zig
+@@ -38,7 +38,7 @@ pub const capability = 110;
+ pub const down_threads = 448;
+ pub const down_smem: u32 = 4 * 55296 + 4 * 256 + 16 * 8 + 8;
+ pub const up_threads = 320;
+-pub const up_smem: u32 = 2 * 49152 + 5 * 8 + 8;
++pub const up_smem: u32 = 2 * 49152 + 7 * 8 + 8;
+ /// Down columns a CTA (two CTAs a 128-row tile cover the 324 columns), the up kernel's dims a CTA.
+ pub const tn = 176;
+ pub const db = 64;
+@@ -182,8 +182,9 @@ pub const ThorHc = struct {
+         b.add(map);
+         try cuda.launch.launch(t.down, .{ .grid = .{ .x = @intCast(tiles * 2) }, .block = .{ .x = down_threads }, .shared = down_smem }, stream, &b);
+         var u: cuda.Args = .{};
+-        for ([_]u64{ act, wu, h, rinv, scale, mixed, xsm }) |v| u.add(v);
++        for ([_]u64{ act, wu, rinv, scale, mixed, xsm }) |v| u.add(v);
+         u.add(@as(c_int, @intCast(rows)));
++        u.add(map);
+         try cuda.launch.launch(t.upmix, .{ .grid = .{ .x = @intCast(tiles * (wt.dims / db)) }, .block = .{ .x = up_threads }, .shared = up_smem }, stream, &u);
+     }
+ };
+-- 
+2.53.0.windows.3
+
