@@ -1,0 +1,90 @@
+{
+  "img_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 611.84,
+    "ttft_reps_ms": [
+      615.83,
+      607.86
+    ],
+    "total_ms": 888.96,
+    "text": "THOR-7429, 5"
+  },
+  "img_4k_jpg": {
+    "ok": true,
+    "prompt_tokens": 4127,
+    "ttft_median_ms": 1362.0,
+    "ttft_reps_ms": [
+      1372.43,
+      1351.57
+    ],
+    "total_ms": 2063.21,
+    "text": "The text in the box is \"4K-BLACKWELL-90\". There are 4 blue squares."
+  },
+  "img_1080p_png": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 616.2,
+    "ttft_reps_ms": [
+      615.54,
+      616.87
+    ],
+    "total_ms": 1048.42,
+    "text": "Type: PNG-ALPHA-314\nTriangles: 3"
+  },
+  "img_1080p_webp": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 604.87,
+    "ttft_reps_ms": [
+      606.22,
+      603.51
+    ],
+    "total_ms": 1059.86,
+    "text": "Text: WEBP-ZIG-512\nCircles: 6"
+  },
+  "batch_4x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 8212,
+    "ttft_median_ms": 2143.48,
+    "ttft_reps_ms": [
+      2138.53,
+      2148.44
+    ],
+    "total_ms": 2905.83,
+    "text": "BATCH-IMG-1\nBATCH-IMG-2\nBATCH-IMG-3\nBATCH-IMG-4"
+  },
+  "batch_8x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 16380,
+    "ttft_median_ms": 4114.2,
+    "ttft_reps_ms": [
+      4112.17,
+      4116.23
+    ],
+    "total_ms": 5880.39,
+    "text": "Here are the BATCH-IMG labels from each of the 8 images:\n\n1. BATCH-IMG-1\n2. BATCH-IMG-2\n3. BATCH-IMG-3\n4. BATCH-IMG-4\n5. BATCH-IMG-5\n6. BATCH-IMG-6"
+  },
+  "vid_1080p_6s_h264": {
+    "ok": true,
+    "prompt_tokens": 8032,
+    "ttft_median_ms": 1960.7,
+    "ttft_reps_ms": [
+      1980.56,
+      1940.84
+    ],
+    "total_ms": 2420.84,
+    "text": "Scene 1: Red\nScene 2: Green\nScene 3: Blue"
+  },
+  "vid_1080p_10s_hevc": {
+    "ok": true,
+    "prompt_tokens": 8106,
+    "ttft_median_ms": 1983.63,
+    "ttft_reps_ms": [
+      1990.8,
+      1976.46
+    ],
+    "total_ms": 2792.46,
+    "text": "Scene 1: Red, Scene 2: Green, Scene 3: Blue, Scene 4: Yellow, Scene 5: Purple"
+  }
+}

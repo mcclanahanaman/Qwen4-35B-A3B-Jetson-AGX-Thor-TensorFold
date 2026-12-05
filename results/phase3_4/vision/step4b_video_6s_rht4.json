@@ -1,0 +1,13 @@
+{
+  "vid_1080p_6s_h264": {
+    "ok": true,
+    "prompt_tokens": 8032,
+    "ttft_median_ms": 1746.88,
+    "ttft_reps_ms": [
+      1798.07,
+      1695.68
+    ],
+    "total_ms": 1982.17,
+    "text": "Scene 1: Red, Scene 2: Green, Scene 3: Blue"
+  }
+}

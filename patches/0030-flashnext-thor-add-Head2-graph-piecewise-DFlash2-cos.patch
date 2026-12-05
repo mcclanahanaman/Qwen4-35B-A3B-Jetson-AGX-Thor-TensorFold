@@ -1,0 +1,271 @@
+From be68aa6e1d9a890e159b8636f3607fec6100b805 Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 07:55:55 -0500
+Subject: [PATCH 30/30] flashnext(thor): add Head2+graph piecewise DFlash2 cost
+ calibration and shared_cap=3
+
+---
+ zig/src/core/lanes/drafted.zig                |  2 +-
+ .../families/flashnext/cuda_batch_side.zig    |  2 +-
+ zig/src/families/flashnext/cuda_dflash.zig    | 47 ++++++++-
+ .../families/flashnext/cuda_lanes_taps.zig    | 96 ++++++++++++++++++-
+ .../flashnext/cuda_mtp_nonfinite_fixture.zig  |  1 +
+ 5 files changed, 139 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index ffe69ed2a..fac260703 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -129,10 +129,10 @@ pub const Drafted = struct {
+         if (d.tree_nodes > 0) {
+             // the drafter grows its own trees, best first, and prices their nodes
+             m.drafts = @min(d.tree_nodes, if (target.exact_width > 1) target.exact_width - 1 else 0);
+-            if (d.shared_cap > 0) m.shared_mtp_cap = if (m.shared_mtp_cap > 0) @min(m.shared_mtp_cap, d.shared_cap) else d.shared_cap;
+             m.draft_probabilities = x.drafter.vtable.chances != null;
+             m.head_trees = false;
+         }
++        if (d.shared_cap > 0) m.shared_mtp_cap = if (m.shared_mtp_cap > 0) @min(m.shared_mtp_cap, d.shared_cap) else d.shared_cap;
+         m.limit_shared_drafts = (target.limit_shared_drafts or d.limit_shared_drafts) and
+             !m.draft_probabilities and m.draft_confidence == null;
+         if (d.copy_match > 0) m.copy_match = d.copy_match;
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 960bc6037..d95f5eae2 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -54,7 +54,7 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
+     const w = native.shared[2].native.?;
+     if (@import("cuda_thor_pass.zig").wantsSharedDirect(pass, st, native.world, n)) {
+         try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
+-        pass.shared_direct = true;
++        if (comptime @hasField(@TypeOf(pass.*), "shared_direct")) pass.shared_direct = true;
+         return;
+     }
+     if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 37a0daa19..eff9e6bbd 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -100,6 +100,7 @@ const Held = struct {
+     gpa: std.mem.Allocator,
+     host: *Host,
+     draft: *Draft,
++    shared_cap: u32 = 0,
+     stats: Stats = .{},
+     table: lanes.drafter.Drafter.VTable = undefined,
+     inner: lanes.drafter.Drafter = undefined,
+@@ -111,7 +112,10 @@ const Held = struct {
+         return of(p).inner.taps();
+     }
+     fn facts(p: *anyopaque) lanes.drafter.Facts {
+-        return of(p).inner.facts();
++        const h = of(p);
++        var f = h.inner.facts();
++        if (h.shared_cap > 0) f.shared_cap = h.shared_cap;
++        return f;
+     }
+     fn openStream(p: *anyopaque, s: *lanes.Stream) anyerror!void {
+         return of(p).inner.open(s);
+@@ -201,6 +205,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, engine: *prompt.Engine, stream:
+     errdefer drafter.deinit();
+     drafter.chains = true; // the target's verify takes a chain's rows alone
+     drafter.target_taps = ring_rows * drafter.c.n_taps * wt.dims * 2;
++    var shared_cap: u32 = 0;
+     const thor = try attribute(d, .compute_capability_major) == 11 and try attribute(d, .compute_capability_minor) == 0;
+     if (thor and drafter.c.kind == .dflash2) {
+         const env = @import("sys").environment;
+@@ -220,16 +225,21 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, engine: *prompt.Engine, stream:
+             drafter.shortlist_n = clamped;
+             drafter.shortlist_rate = true;
+         }
+-        std.log.info("flashnext(thor): DFlash2 shortlist={d} (rate={}), causal_trim={}, wide_verify={}, graphs={}, absorb_batch={}", .{ drafter.shortlist_n, drafter.shortlist_rate, drafter.causal_trim, host.affine.wide_verify, drafter.graphs.on, drafter.absorb_batch });
++        // Keep multi-stream causal DFlash2 inside the m16 verify + active_block=4 sweet spot and avoid graph shape thrashing.
++        const default_cap: u32 = if (drafter.causal_trim and drafter.c.block == 8) 3 else 0;
++        shared_cap = if (std.c.getenv("TF_THOR_DFLASH_SHARED_CAP")) |v| (std.fmt.parseInt(u32, std.mem.span(v), 10) catch default_cap) else default_cap;
++        std.log.info("flashnext(thor): DFlash2 shortlist={d} (rate={}), causal_trim={}, shared_cap={d}, wide_verify={}, graphs={}, absorb_batch={}", .{ drafter.shortlist_n, drafter.shortlist_rate, drafter.causal_trim, shared_cap, host.affine.wide_verify, drafter.graphs.on, drafter.absorb_batch });
+     }
+     const held = try gpa.create(Held);
+-    held.* = .{ .gpa = gpa, .host = host, .draft = drafter };
++    held.* = .{ .gpa = gpa, .host = host, .draft = drafter, .shared_cap = shared_cap };
+     std.log.info("flashnext: DFlash2 drafter, block {d}, {s} block attention, a hold level {d:.2} ms", .{ drafter.c.block, if (drafter.c.causal) "causal" else "whole", drafter.step_ms });
+     held.inner = drafter.drafter();
+     held.table = .{ .taps = Held.taps, .facts = Held.facts, .open = Held.openStream, .absorb = Held.absorb, .hold = Held.hold, .held = Held.held, .release = Held.release };
+     return .{ .drafter = .{ .kind = "DFlash2", .ptr = held, .vtable = &held.table }, .ctx = held, .close = close, .reserve = reserve };
+ }
+ 
++pub const CostPoint = struct { width: u32, ms: f64 };
++
+ /// The target's window ms for the depth rule: `one` for a row and `row` for each more, up to two blocks of rows.
+ pub fn setCosts(p: *anyopaque, one: f64, row: f64) void {
+     const h: *Held = @ptrCast(@alignCast(p));
+@@ -237,6 +247,37 @@ pub fn setCosts(p: *anyopaque, one: f64, row: f64) void {
+     std.log.info("flashnext: a window of one row takes {d:.1} ms, {d:.2} ms a row more", .{ one, row });
+ }
+ 
++/// Piecewise-linear window ms across 1..max_width from measured anchor points (must be sorted by width, starting at 1).
++pub fn setCostsTable(p: *anyopaque, points: []const CostPoint) void {
++    const h: *Held = @ptrCast(@alignCast(p));
++    if (points.len == 0) return;
++    const max_w = points[points.len - 1].width;
++    var seg: usize = 0;
++    var w: u32 = 1;
++    while (w <= max_w) : (w += 1) {
++        while (seg + 1 < points.len and points[seg + 1].width < w) seg += 1;
++        const ms = if (w <= points[0].width)
++            points[0].ms
++        else if (seg + 1 >= points.len)
++            points[points.len - 1].ms
++        else blk: {
++            const a = points[seg];
++            const b = points[seg + 1];
++            const span: f64 = @floatFromInt(b.width - a.width);
++            break :blk a.ms + (b.ms - a.ms) * @as(f64, @floatFromInt(w - a.width)) / span;
++        };
++        h.draft.setCost(w, ms);
++    }
++    std.log.info("flashnext(thor): Head2+graph window costs calibrated: 1:{d:.2}ms 4:{d:.2}ms 8:{d:.2}ms 16:{d:.2}ms {d}:{d:.2}ms", .{
++        costAt(points, 1), costAt(points, 4), costAt(points, 8), costAt(points, 16), max_w, points[points.len - 1].ms,
++    });
++}
++
++fn costAt(points: []const CostPoint, w: u32) f64 {
++    for (points) |pt| if (pt.width == w) return pt.ms;
++    return points[points.len - 1].ms;
++}
++
+ fn reserve(p: *anyopaque, streams: u32) anyerror!void {
+     const h: *Held = @ptrCast(@alignCast(p));
+     try h.draft.reserve(streams);
+diff --git a/zig/src/families/flashnext/cuda_lanes_taps.zig b/zig/src/families/flashnext/cuda_lanes_taps.zig
+index 13a625859..c3f335a33 100644
+--- a/zig/src/families/flashnext/cuda_lanes_taps.zig
++++ b/zig/src/families/flashnext/cuda_lanes_taps.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const wt = @import("cuda_prompt_wt.zig");
++const prompt = @import("cuda_prompt.zig");
+ const taps = @import("cuda_batch_taps.zig");
+ const be = lanes.backend;
+ 
+@@ -103,15 +104,102 @@ pub fn openDrafter(comptime Cuda: type) fn (std.mem.Allocator, std.Io, *anyopaqu
+             if (own.ranks != null or own.head == null) return error.FlashNextDrafterNeedsOneRankAndHead;
+             const opened = try @import("cuda_dflash.zig").open(gpa, io, own.engine, own.stream, &own.glue, ringRows(own.engine.chunk), dir, bits);
+             errdefer opened.close(opened.ctx);
+-            // the depth rule prices a window by its rows: one row and eight timed here, the rest on their line
+-            const one = try windowMs(own, io, 1);
+-            const eight = try windowMs(own, io, 8);
+-            @import("cuda_dflash.zig").setCosts(opened.ctx, one, @max(0, eight - one) / 7.0);
++            // Thor: time the actual Head2 + graphed window curve across 1..32 rows (TF_THOR_DFLASH_COST_CAL=0: legacy 1/8 line).
++            if (own.engine.batch_k.thor != null and thorCostCalEnabled()) {
++                try calibrateThorCosts(own, io, opened.ctx);
++            } else {
++                // the depth rule prices a window by its rows: one row and eight timed here, the rest on their line
++                const one = try windowMs(own, io, 1);
++                const eight = try windowMs(own, io, 8);
++                @import("cuda_dflash.zig").setCosts(opened.ctx, one, @max(0, eight - one) / 7.0);
++            }
+             return opened;
+         }
+     }.open;
+ }
+ 
++fn thorCostCalEnabled() bool {
++    const raw = std.c.getenv("TF_THOR_DFLASH_COST_CAL") orelse return true;
++    return !std.mem.eql(u8, std.mem.span(raw), "0");
++}
++
++fn calibrateThorCosts(own: anytype, io: std.Io, ctx: *anyopaque) !void {
++    defer own.engine.graphs.clear(own.gpa);
++    const dflash = @import("cuda_dflash.zig");
++    const head_k: u8 = if (own.engine.head2 != null) 1 else 0;
++    // Warm up GPU clocks and JIT caches before timing width 1.
++    _ = try windowMsHead2(own, io, 1, head_k);
++    const solo_widths = [_]u32{ 1, 2, 4, 8, 12, 16 };
++    var points: [9]dflash.CostPoint = undefined;
++    var n: usize = 0;
++    var solo_16: f64 = 0;
++    for (solo_widths) |w| {
++        const ms = try windowMsHead2(own, io, w, head_k);
++        const floor = if (n > 0) points[n - 1].ms + 0.05 * @as(f64, @floatFromInt(w - points[n - 1].width)) else ms;
++        const clamped = @max(floor, ms);
++        points[n] = .{ .width = w, .ms = clamped };
++        n += 1;
++        if (w == 16) solo_16 = clamped;
++    }
++    const sh_16 = try sharedWindowMs(own, io, 16, head_k);
++    for ([_]u32{ 20, 24, 32 }) |w| {
++        const sh_ms = try sharedWindowMs(own, io, w, head_k);
++        const floor = points[n - 1].ms + 0.05 * @as(f64, @floatFromInt(w - points[n - 1].width));
++        const ms = @max(floor, solo_16 + @max(0.0, sh_ms - sh_16));
++        points[n] = .{ .width = w, .ms = ms };
++        n += 1;
++    }
++    dflash.setCostsTable(ctx, points[0..n]);
++}
++
++/// Graphed + Head2 solo pass of `rows` rows (1..16); iter 0 captures the graph, min of iters 1..3 returned.
++fn windowMsHead2(own: anytype, io: std.Io, rows: usize, head_k: u8) !f64 {
++    var seq = try own.engine.newSeq(128);
++    defer seq.deinit(own.gpa);
++    var ids: [16]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i * 97);
++    const hooks: prompt.batch.Hooks = .{ .logits = .all, .logits_out = own.logits.ptr, .host_logits = false, .head_k = head_k };
++    var best: f64 = std.math.inf(f64);
++    for (0..4) |it| {
++        try own.stream.synchronize();
++        const t0 = std.Io.Clock.awake.now(io);
++        try own.engine.forward(@TypeOf(own.tri()), own.tri(), &seq, ids[0..rows], hooks);
++        try own.stream.synchronize();
++        const ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
++        if (it > 0) best = @min(best, ms);
++    }
++    return best;
++}
++
++/// Graphed + Head2 4-stream shared verify pass of `rows` total rows (multiple of 4, <= 32).
++fn sharedWindowMs(own: anytype, io: std.Io, rows: usize, head_k: u8) !f64 {
++    const per = rows / 4;
++    var seqs: [4]prompt.Seq = undefined;
++    var made: usize = 0;
++    errdefer for (seqs[0..made]) |*s| s.deinit(own.gpa);
++    for (&seqs) |*s| {
++        s.* = try own.engine.newSeq(64);
++        made += 1;
++    }
++    defer for (&seqs) |*s| s.deinit(own.gpa);
++    var ids: [32]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i * 97);
++    var wins: [4]prompt.Engine.Window = undefined;
++    for (&wins, &seqs, 0..) |*w, *s, i| {
++        w.* = .{ .seq = s, .ids = ids[i * per ..][0..per], .head_k = head_k };
++    }
++    var best: f64 = std.math.inf(f64);
++    for (0..4) |it| {
++        try own.stream.synchronize();
++        const t0 = std.Io.Clock.awake.now(io);
++        try own.engine.windows(@TypeOf(own.tri()), own.tri(), &wins, own.logits.ptr);
++        try own.stream.synchronize();
++        const ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
++        if (it > 0) best = @min(best, ms);
++    }
++    return best;
++}
++
+ /// The quickest of three passes of `rows` rows on a scratch sequence, in ms.
+ fn windowMs(own: anytype, io: std.Io, rows: usize) !f64 {
+     var seq = try own.engine.newSeq(64);
+diff --git a/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig b/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig
+index 86d3fc1fd..e8f24ba97 100644
+--- a/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig
++++ b/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig
+@@ -194,6 +194,7 @@ pub fn headIds(d: *cuda.Driver, ids: []const u32) !mtp.Head {
+     h.draw_batch = .{ .scores = .{ .d = d, .ptr = 0xA000, .len = @import("cuda_draft_draw.zig").scoreBytes(ids.len) }, .device = .{ .d = d, .ptr = 0x9000, .len = @import("cuda_draw_batch.zig").bytes }, .host = &Device.batch_host, .on = true };
+     h.best_fn = .{ .d = d, .handle = @ptrFromInt(1) };
+     h.split = null;
++    h.topk_split = null;
+     h.topk_fn = .{ .d = d, .handle = @ptrFromInt(2) };
+     return h;
+ }
+-- 
+2.53.0.windows.3
+

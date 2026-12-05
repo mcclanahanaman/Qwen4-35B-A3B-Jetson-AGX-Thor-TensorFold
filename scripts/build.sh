@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the dual-shape (80B + 35B) sm_110a TensorFold CUDA server from source:
-# upstream TensorFold v1.3.8 (fb00ac31e) + this repository's atomic patches.
+# upstream TensorFold v1.3.8 (fb00ac31e) + this repository's 30 atomic patches (0001-0030).
 #
 # Requirements: Zig 0.17.0, CUDA 13.x (nvcc), git.
 # Usage: scripts/build.sh [WORKDIR]   (default: ./build)
@@ -23,7 +23,7 @@ if [ ! -d "$WORK/TensorFold/.git" ]; then
 fi
 
 cd "$WORK/TensorFold"
-if ! git log -1 --format=%s | grep -q 'DFlash2'; then
+if ! git log -1 --format=%s | grep -q 'shared_cap=3'; then
   git checkout -q "$BASE"
   git -c user.name=recipe -c user.email=recipe@localhost am "$HERE"/patches/*.patch
 fi

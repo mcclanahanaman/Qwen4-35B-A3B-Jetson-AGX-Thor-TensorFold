@@ -1,0 +1,25 @@
+{
+  "label": "rht4_final_vs_exact",
+  "positions": 2546,
+  "files": 16,
+  "ref_nll": 0.417503,
+  "cand_nll": 0.42758,
+  "ref_ppl": 1.51817,
+  "cand_ppl": 1.53354,
+  "delta_nll": 0.010077,
+  "ci95_token": [
+    -0.004094,
+    0.024248
+  ],
+  "ci95_cluster": [
+    -0.006606,
+    0.032094
+  ],
+  "ci_straddles_zero": true,
+  "top1_agree": 0.929694,
+  "top1_matches": "2367/2546",
+  "median_kl": 0.0008037,
+  "mean_kl": 0.0511412,
+  "p95_kl": 0.2610093,
+  "max_reply_logit_diff": 8.75
+}

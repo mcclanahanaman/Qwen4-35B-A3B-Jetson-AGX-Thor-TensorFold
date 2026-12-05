@@ -1,0 +1,90 @@
+{
+  "img_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 511.61,
+    "ttft_reps_ms": [
+      515.56,
+      507.66
+    ],
+    "total_ms": 733.39,
+    "text": "THOR-7429, 5"
+  },
+  "img_4k_jpg": {
+    "ok": true,
+    "prompt_tokens": 4127,
+    "ttft_median_ms": 1197.59,
+    "ttft_reps_ms": [
+      1213.4,
+      1181.77
+    ],
+    "total_ms": 2016.98,
+    "text": "Based on the image provided, the exact text inside the box is **4K-BLACKWELL-90**.\n\nThere are **4** blue squares below the text."
+  },
+  "img_1080p_png": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 526.68,
+    "ttft_reps_ms": [
+      526.89,
+      526.47
+    ],
+    "total_ms": 774.55,
+    "text": "PNG-ALPHA-314, 3"
+  },
+  "img_1080p_webp": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 519.26,
+    "ttft_reps_ms": [
+      520.04,
+      518.48
+    ],
+    "total_ms": 1038.48,
+    "text": "The text in the box is \"WEBP-ZIG-512\". There are 6 yellow circles."
+  },
+  "batch_4x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 8212,
+    "ttft_median_ms": 1872.63,
+    "ttft_reps_ms": [
+      1875.67,
+      1869.6
+    ],
+    "total_ms": 2480.59,
+    "text": "BATCH-IMG-1\nBATCH-IMG-2\nBATCH-IMG-3\nBATCH-IMG-4"
+  },
+  "batch_8x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 16380,
+    "ttft_median_ms": 3643.15,
+    "ttft_reps_ms": [
+      3632.56,
+      3653.74
+    ],
+    "total_ms": 5050.0,
+    "text": "Here are the BATCH-IMG labels from each of the 8 images:\n\n1. BATCH-IMG-1\n2. BATCH-IMG-2\n3. BATCH-IMG-3\n4. BATCH-IMG-4\n5. BATCH-IMG-5\n6. BATCH-IMG-6"
+  },
+  "vid_1080p_6s_h264": {
+    "ok": true,
+    "prompt_tokens": 8032,
+    "ttft_median_ms": 1705.5,
+    "ttft_reps_ms": [
+      1726.99,
+      1684.02
+    ],
+    "total_ms": 2062.43,
+    "text": "Scene 1: Red, Scene 2: Green, Scene 3: Blue"
+  },
+  "vid_1080p_10s_hevc": {
+    "ok": true,
+    "prompt_tokens": 8106,
+    "ttft_median_ms": 1750.6,
+    "ttft_reps_ms": [
+      1758.27,
+      1742.94
+    ],
+    "total_ms": 2903.76,
+    "text": "Here are the scene numbers and background colors in chronological order:\n\n1. Scene 1: Red\n2. Scene 2: Green\n3. Scene 3: Blue\n4. Scene 4: Yellow\n5. Scene 5: Purple"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "img_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 644.49,
+    "ttft_reps_ms": [
+      764.86,
+      524.12
+    ],
+    "total_ms": 760.85,
+    "text": "THOR-7429; there are 5 red circles"
+  }
+}

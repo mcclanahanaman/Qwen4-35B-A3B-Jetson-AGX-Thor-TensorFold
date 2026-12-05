@@ -1,0 +1,25 @@
+{
+  "label": "mxfp8_w4a4_vs_mxfp8_base",
+  "positions": 2546,
+  "files": 16,
+  "ref_nll": 0.423251,
+  "cand_nll": 0.423876,
+  "ref_ppl": 1.52692,
+  "cand_ppl": 1.52787,
+  "delta_nll": 0.000626,
+  "ci95_token": [
+    -0.00574,
+    0.006991
+  ],
+  "ci95_cluster": [
+    -0.007117,
+    0.007766
+  ],
+  "ci_straddles_zero": true,
+  "top1_agree": 0.966222,
+  "top1_matches": "2460/2546",
+  "median_kl": 0.000154,
+  "mean_kl": 0.0125766,
+  "p95_kl": 0.0639361,
+  "max_reply_logit_diff": 4.875
+}

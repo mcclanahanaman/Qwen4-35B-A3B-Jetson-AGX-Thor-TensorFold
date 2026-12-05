@@ -1,0 +1,90 @@
+{
+  "img_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 7237.31,
+    "ttft_reps_ms": [
+      7255.35,
+      7219.26
+    ],
+    "total_ms": 8640.76,
+    "text": "The user wants the exact text inside the box and a count of red circles. Looking at the image: the box contains \"THOR-7429\". Below there are red circles arranged in a row. Let me count them: 1, 2, 3, 4, 5. Five"
+  },
+  "img_4k_jpg": {
+    "ok": true,
+    "prompt_tokens": 4127,
+    "ttft_median_ms": 24289.77,
+    "ttft_reps_ms": [
+      24292.52,
+      24287.02
+    ],
+    "total_ms": 25675.57,
+    "text": "The user wants the exact text inside the white-bordered box and the count of blue squares. Looking at the image, the box contains \"4K-BLACKWELL-90\" (the text extends slightly beyond the box but the intended string is clear). Below, there are four blue squares in a row."
+  },
+  "img_1080p_png": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 7237.03,
+    "ttft_reps_ms": [
+      7230.37,
+      7243.69
+    ],
+    "total_ms": 8669.7,
+    "text": "The user wants the exact text inside the box and a count of green triangles. Looking at the image: the box contains \"PNG-ALPHA-314\". Below there are three green triangles. I need to provide a concise answer. Let me verify the triangle count: one at left, one center, one"
+  },
+  "img_1080p_webp": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 7222.84,
+    "ttft_reps_ms": [
+      7221.47,
+      7224.2
+    ],
+    "total_ms": 8651.47,
+    "text": "The user wants the exact text inside the box and a count of yellow circles. Looking at the image: the box contains \"WEBP-ZIG-512\". Below there are yellow circles arranged in a row. Let me count them: 1, 2, 3, 4, 5,"
+  },
+  "batch_4x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 8212,
+    "ttft_median_ms": 28683.06,
+    "ttft_reps_ms": [
+      28691.47,
+      28674.64
+    ],
+    "total_ms": 30057.98,
+    "text": "The user wants the BATCH-IMG label from each of the four images. Looking at the images: first is red with \"BATCH-IMG-1\", second is green with \"BATCH-IMG-2\", third is blue with \"BATCH-IMG-3\", fourth is gold/yellow with \"B"
+  },
+  "batch_8x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 16380,
+    "ttft_median_ms": 57128.42,
+    "ttft_reps_ms": [
+      57137.19,
+      57119.64
+    ],
+    "total_ms": 58515.47,
+    "text": "The user wants the BATCH-IMG label from each of the 8 images. Let me look at each image carefully. Each image has a black box with white text \"BATCH-IMG-N\" where N is the number. The number of circles varies but the label is what's asked.\n\nImage 1:"
+  },
+  "vid_1080p_6s_h264": {
+    "ok": true,
+    "prompt_tokens": 8032,
+    "ttft_median_ms": 18500.49,
+    "ttft_reps_ms": [
+      18518.15,
+      18482.83
+    ],
+    "total_ms": 19862.87,
+    "text": "The user wants the scene numbers and background colors in chronological order from the video frames. Let me look at the frames.\n\nFrames 1-2 (T=0.00s, 1.10s): \"SCENE 1: RED\" with red background.\nFrames 3-4"
+  },
+  "vid_1080p_10s_hevc": {
+    "ok": true,
+    "prompt_tokens": null,
+    "ttft_median_ms": 2395.73,
+    "ttft_reps_ms": [
+      2397.76,
+      2393.71
+    ],
+    "total_ms": 2393.71,
+    "text": ""
+  }
+}

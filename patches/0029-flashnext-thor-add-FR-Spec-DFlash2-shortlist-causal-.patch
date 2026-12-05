@@ -1,0 +1,511 @@
+From 9f6da06a92f6006e5a1e4073d9da000db93e84ee Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 07:34:46 -0500
+Subject: [PATCH 29/30] flashnext(thor): add FR-Spec DFlash2 shortlist, causal
+ trim, wide_verify, and fused drafter projections
+
+---
+ zig/src/cuda/affine4_kernels.zig              |   7 +
+ zig/src/families/flashnext/cuda_dflash.zig    |  20 ++-
+ zig/src/families/qwen3_5/cuda_draft.zig       |  22 ++-
+ .../families/qwen3_5/cuda_draft_absorb.zig    |   3 +
+ zig/src/families/qwen3_5/cuda_draft_frame.zig | 138 ++++++++++++------
+ .../families/qwen3_5/cuda_draft_graphs.zig    |  16 +-
+ .../families/qwen3_5/cuda_draft_support.zig   |   1 +
+ 7 files changed, 153 insertions(+), 54 deletions(-)
+
+diff --git a/zig/src/cuda/affine4_kernels.zig b/zig/src/cuda/affine4_kernels.zig
+index a4cfda556..1aee4b155 100644
+--- a/zig/src/cuda/affine4_kernels.zig
++++ b/zig/src/cuda/affine4_kernels.zig
+@@ -274,6 +274,13 @@ pub const Affine4Kernels = struct {
+     pub fn verify(a: *const Affine4Kernels, s: Stream, x: u64, xs: u64, weight: Affine4, out: u64, rows: usize) !void {
+         if (rows == 0 or rows > a.verifyRows()) return error.WindowTooWide;
+         if (rows <= max_rows) return a.decode(s, x, xs, weight, out, rows);
++        if (!a.pdl and a.split != null and splitK(weight.n, weight.k) > 1) {
++            var at: usize = 0;
++            while (at < rows) : (at += max_rows) {
++                try a.decode(s, x + at * weight.k * 2, xs + at * (weight.k / 64) * 4, weight, out + at * weight.n * 2, @min(max_rows, rows - at));
++            }
++            return;
++        }
+         if (rows <= 32) return a.cluster32(s, x, xs, weight, out, rows);
+         if (rows <= 64) return a.wide(a.verify64_fn, linear.verify64_smem, 64, s, x, xs, weight, out, rows);
+         return a.wide(a.verify128_fn, linear.verify128_smem, 128, s, x, xs, weight, out, rows);
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index a71678f14..37a0daa19 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -203,8 +203,24 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, engine: *prompt.Engine, stream:
+     drafter.target_taps = ring_rows * drafter.c.n_taps * wt.dims * 2;
+     const thor = try attribute(d, .compute_capability_major) == 11 and try attribute(d, .compute_capability_minor) == 0;
+     if (thor and drafter.c.kind == .dflash2) {
+-        if (@import("sys").environment.rawText("TF_DFLASH_GRAPH") == null) drafter.graphs.on = true;
+-        if (@import("sys").environment.rawText("TF_Q35_DFLASH_ABSORB_BATCH") == null) drafter.absorb_batch = true;
++        const env = @import("sys").environment;
++        if (env.rawText("TF_DFLASH_GRAPH") == null) drafter.graphs.on = true;
++        if (env.rawText("TF_Q35_DFLASH_ABSORB_BATCH") == null) drafter.absorb_batch = true;
++        const wide_v = if (std.c.getenv("TF_THOR_DFLASH_WIDE_VERIFY")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++        host.affine.wide_verify = wide_v;
++        const ctrim = if (std.c.getenv("TF_THOR_DFLASH_CAUSAL_TRIM")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++        drafter.causal_trim = ctrim and drafter.c.causal;
++        const sl_raw = std.c.getenv("TF_THOR_DFLASH_VOCAB_SHORTLIST");
++        const sl_val: usize = if (sl_raw) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 98304) else 98304;
++        if (sl_val == 0) {
++            drafter.shortlist_n = 98304;
++            drafter.shortlist_rate = false;
++        } else {
++            const clamped = @min(@max((sl_val / 128) * 128, 16384), 98304);
++            drafter.shortlist_n = clamped;
++            drafter.shortlist_rate = true;
++        }
++        std.log.info("flashnext(thor): DFlash2 shortlist={d} (rate={}), causal_trim={}, wide_verify={}, graphs={}, absorb_batch={}", .{ drafter.shortlist_n, drafter.shortlist_rate, drafter.causal_trim, host.affine.wide_verify, drafter.graphs.on, drafter.absorb_batch });
+     }
+     const held = try gpa.create(Held);
+     held.* = .{ .gpa = gpa, .host = host, .draft = drafter };
+diff --git a/zig/src/families/qwen3_5/cuda_draft.zig b/zig/src/families/qwen3_5/cuda_draft.zig
+index a8d2cb060..56da5863b 100644
+--- a/zig/src/families/qwen3_5/cuda_draft.zig
++++ b/zig/src/families/qwen3_5/cuda_draft.zig
+@@ -109,6 +109,15 @@ pub fn DraftOf(comptime E: type) type {
+     graphs: graphs.Graphs = .{},
+     /// The target verifies chains alone (a host that takes no tree windows sets it).
+     chains: bool = false,
++    /// FR-Spec / VocabTrim draft-only lm_head first-span width (multiple of 128, <= 98304) and miss-rate widening.
++    shortlist_n: usize = 98304,
++    shortlist_rate: bool = false,
++    /// Causal block truncation (active_block in {4, 8} when causal and max_depth <= 3).
++    causal_trim: bool = false,
++    active_block: usize = 0,
++    pub fn activeBlock(d: *const Self) usize {
++        return if (d.active_block != 0) d.active_block else d.c.block;
++    }
+     pub const TapRows = @import("cuda_draft.zig").TapRows;
+     /// all: every stream is a pool lane (TF_QWEN_KV_PAGES_ALL), so the drafter keeps no ring of its own.
+     pub const RingOf = struct { ctx: *anyopaque, ring: *const fn (*anyopaque, *Stream) ?u64, all: bool = false };
+@@ -308,6 +317,10 @@ pub fn DraftOf(comptime E: type) type {
+         return d.projManyInner(ls, x, outs, rows, sums, false);
+     }
+ 
++    pub fn projManyAgain(d: *Self, ls: []const cuda.qlinear.Affine4, x: u64, outs: []const u64, rows: usize) !void {
++        return d.projManyInner(ls, x, outs, rows, false, true);
++    }
++
+     fn projManyInner(d: *Self, ls: []const cuda.qlinear.Affine4, x: u64, outs: []const u64, rows: usize, sums: bool, segmented: bool) !void {
+         const e = d.e;
+         if (ls.len == 0 or ls.len != outs.len) return error.UnexpectedTensor;
+@@ -394,17 +407,18 @@ pub fn DraftOf(comptime E: type) type {
+     }
+ 
+     pub fn selectHold(d: *Self, ctx: *Ctx, it: dr.Hold) !void {
+-        const rows = d.c.block - 1;
++        const blk = d.activeBlock();
++        const rows = blk - 1;
+         ctx.grown = 0;
+         // a sampled hold's candidates ranked as its target draw ranks them (its seed, each draft's position)
+         d.drawn = .{ .sampling = it.sampling, .position = it.position };
+         defer d.drawn = .{};
+         if (it.lanes) |shape| return d.selectLanes(ctx, it.pending, rows, shape);
+-        const limit = if (d.c.block == 16) d.tree_nodes else 0;
++        const limit = if (blk == 16) d.tree_nodes else 0;
+         if (limit > 0) {
+             // the whole budget whenever drafts are asked: the block's forward costs the same at any depth
+             const n = if (it.depth == 0) 0 else limit;
+-            const capture: ?*tree.GrowTrace = if (d.trace == null or d.trace.?.captures.len == 0) null else &d.trace.?.captures[ctx.trace_base / (d.c.block - 1)];
++            const capture: ?*tree.GrowTrace = if (d.trace == null or d.trace.?.captures.len == 0) null else &d.trace.?.captures[ctx.trace_base / (blk - 1)];
+             ctx.grown = tree.growTraced(d.candidates(rows), it.pending, rows, n, &ctx.held, &ctx.parents, &ctx.own, capture);
+             ctx.held_n = ctx.grown;
+         } else {
+@@ -465,7 +479,7 @@ pub fn DraftOf(comptime E: type) type {
+         var contexts: [frame.max_streams]*Ctx = undefined;
+         for (items, contexts[0..items.len]) |it, *ctx| {
+             ctx.* = d.streams.get(it.stream) orelse return error.UnknownStream;
+-            frame.scan(ctx.*, it.tokens);
++            frame.scanFor(ctx.*, it.tokens, d.shortlist_n, d.shortlist_rate);
+         }
+         // a hold lands whole or not at all: any failed frame clears every context's drafts
+         errdefer frame.clearDrafts(contexts[0..items.len]);
+diff --git a/zig/src/families/qwen3_5/cuda_draft_absorb.zig b/zig/src/families/qwen3_5/cuda_draft_absorb.zig
+index ad309de42..c8fe86b64 100644
+--- a/zig/src/families/qwen3_5/cuda_draft_absorb.zig
++++ b/zig/src/families/qwen3_5/cuda_draft_absorb.zig
+@@ -148,6 +148,9 @@ fn pass(d: anytype, segs: []const Seg, rows: usize) !void {
+         if (e.affine.pdl) {
+             try d.projManySums(&.{ l.k, l.v }, d.thn, &.{ d.kabs, d.vabs }, rows, false);
+             for (segs) |s| try d.normRope(d.kabs + s.row0 * kw * 2, l.k_norm, d.kn + s.row0 * kw * 2, s.n, c.kv_heads, s.start);
++        } else if (e.affine.split != null and rows <= 16) {
++            try d.projManyAgain(&.{ l.k, l.v }, d.thn, &.{ d.kabs, d.vabs }, rows);
++            for (segs) |s| try d.normRope(d.kabs + s.row0 * kw * 2, l.k_norm, d.kn + s.row0 * kw * 2, s.n, c.kv_heads, s.start);
+         } else {
+             try d.projAgain(l.k, d.thn, d.kabs, rows);
+             for (segs) |s| try d.normRope(d.kabs + s.row0 * kw * 2, l.k_norm, d.kn + s.row0 * kw * 2, s.n, c.kv_heads, s.start);
+diff --git a/zig/src/families/qwen3_5/cuda_draft_frame.zig b/zig/src/families/qwen3_5/cuda_draft_frame.zig
+index 23d851883..9ab0f4f3b 100644
+--- a/zig/src/families/qwen3_5/cuda_draft_frame.zig
++++ b/zig/src/families/qwen3_5/cuda_draft_frame.zig
+@@ -30,8 +30,20 @@ pub fn stagedLen(rank: usize) usize {
+ pub fn segments(st: []u8) []Segment {
+     return @alignCast(std.mem.bytesAsSlice(Segment, st[segments_at..words_at]));
+ }
++pub fn blockOf(d: anytype) usize {
++    return if (@hasField(@TypeOf(d.*), "active_block") and d.active_block != 0) d.active_block else d.c.block;
++}
++pub fn shortlistOf(d: anytype) usize {
++    return if (@hasField(@TypeOf(d.*), "shortlist_n")) d.shortlist_n else spans[0][1];
++}
++pub fn spanWidthFor(first_n: usize) usize {
++    return first_n + (spans[1][1] - spans[1][0]);
++}
+ pub fn stage(c: draft.Config, items: []const dr.Hold, contexts: []const *draft.Ctx, st: []u8) !void {
+-    if (items.len == 0 or items.len > max_streams or contexts.len != items.len or (c.block != 8 and c.block != 16) or st.len < try stagedBytes(c.rank) or @intFromPtr(st.ptr) % 8 != 0) return error.BadDraftFrame;
++    return stageBlock(c, c.block, items, contexts, st);
++}
++pub fn stageBlock(c: draft.Config, blk: usize, items: []const dr.Hold, contexts: []const *draft.Ctx, st: []u8) !void {
++    if (items.len == 0 or items.len > max_streams or contexts.len != items.len or (c.block != 8 and c.block != 16) or blk < 2 or blk > c.block or st.len < try stagedBytes(c.rank) or @intFromPtr(st.ptr) % 8 != 0) return error.BadDraftFrame;
+     for (items, contexts, 0..) |it, ctx, index| {
+         if (it.position == 0 or it.position > std.math.maxInt(i64) - c.block or ctx.end != it.position - 1 or ctx.begin > ctx.end) return error.DraftContextBehind;
+         // a chain drafts a row a depth; a grown tree's depth is its node budget (tree.nodes(), up to the window)
+@@ -45,11 +57,11 @@ pub fn stage(c: draft.Config, items: []const dr.Hold, contexts: []const *draft.C
+             }
+         }
+     }
+-    const ids = std.mem.bytesAsSlice(u32, st[0 .. c.block * items.len * 4]);
++    const ids = std.mem.bytesAsSlice(u32, st[0 .. blk * items.len * 4]);
+     const sg = segments(st);
+     for (items, contexts, 0..) |it, ctx, i| {
+-        ids[i * c.block] = it.pending;
+-        @memset(ids[i * c.block + 1 ..][0 .. c.block - 1], c.mask);
++        ids[i * blk] = it.pending;
++        @memset(ids[i * blk + 1 ..][0 .. blk - 1], c.mask);
+         sg[i] = .{ .ring = ctx.ring.ptr, .begin = @intCast(ctx.begin), .position = @intCast(ctx.end) };
+     }
+ }
+@@ -59,23 +71,24 @@ fn launch(d: anytype, f: cuda.Function, comptime s: sig.Sig, grid: [3]usize, blo
+     return d.e.run(f, grid, block, args);
+ }
+ fn conv(d: anytype, x: u64, base: u64, res: u64, out: u64, rows: usize, branch: c_int) !void {
+-    try d.e.run(d.fns.dyn_conv_batch, .{ rows, (d.c.hidden + 255) / 256, 1 }, .{ 256, 1, 1 }, .{ x, d.dyn, base, res, out, @as(c_int, @intCast(d.c.hidden)), @as(c_int, @intCast(d.c.group)), branch, @as(c_int, @intCast(d.c.block)) });
++    try d.e.run(d.fns.dyn_conv_batch, .{ rows, (d.c.hidden + 255) / 256, 1 }, .{ 256, 1, 1 }, .{ x, d.dyn, base, res, out, @as(c_int, @intCast(d.c.hidden)), @as(c_int, @intCast(d.c.group)), branch, @as(c_int, @intCast(blockOf(d))) });
+ }
+ pub fn rope(d: anytype, x: u64, w: u64, out: u64, rows: usize, heads: usize) !void {
+-    try d.e.run(d.fns.norm_rope_batch, .{ rows * heads, 1, 1 }, .{ 32, 1, 1 }, .{ x, w, out, @as(c_int, @intCast(heads)), @as(c_int, @intCast(heads * 128)), d.segments, @as(c_int, @intCast(d.c.block)), d.c.eps, d.c.theta });
++    try d.e.run(d.fns.norm_rope_batch, .{ rows * heads, 1, 1 }, .{ 32, 1, 1 }, .{ x, w, out, @as(c_int, @intCast(heads)), @as(c_int, @intCast(heads * 128)), d.segments, @as(c_int, @intCast(blockOf(d))), d.c.eps, d.c.theta });
+ }
+ pub fn attention(d: anytype, rows: usize, layer: usize) !void {
+     const c = d.c;
+     // causal: DSpine's block rows see the rows up to their own; DFlash2's see the whole block
+-    const partial = .{ d.q, d.kb, d.vb, d.segments, @as(c_int, @intCast(c.block)), @as(c_int, @intCast(c.heads)), @as(c_int, @intCast(c.kv_heads)), @as(c_int, @intCast(c.ringRows())), @as(c_int, @intCast(c.window)), @as(c_int, @intCast(layer)), @as(c_int, @intCast(c.chunks())), @as(c_int, @intFromBool(c.kind == .dspine or (@hasField(@TypeOf(c), "causal") and c.causal))), d.pm, d.pl, d.po };
++    const partial = .{ d.q, d.kb, d.vb, d.segments, @as(c_int, @intCast(blockOf(d))), @as(c_int, @intCast(c.heads)), @as(c_int, @intCast(c.kv_heads)), @as(c_int, @intCast(c.ringRows())), @as(c_int, @intCast(c.window)), @as(c_int, @intCast(layer)), @as(c_int, @intCast(c.chunks())), @as(c_int, @intFromBool(c.kind == .dspine or (@hasField(@TypeOf(c), "causal") and c.causal))), d.pm, d.pl, d.po };
+     try launch(d, d.fns.attn_partial, sig.draft_partial, .{ rows, c.heads, c.chunks() }, .{ 128, 1, 1 }, partial);
+     const merge = .{ d.pm, d.pl, d.po, @as(c_int, @intCast(c.heads)), @as(c_int, @intCast(c.chunks())), d.att };
+     try launch(d, d.fns.attn_merge, sig.draft_merge, .{ rows, c.heads, 1 }, .{ 32, 1, 1 }, merge);
+ }
+ pub fn publish(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx) !void {
+     defer d.selection_base = 0;
++    const per = blockOf(d) - 1;
+     for (items, contexts, 0..) |it, ctx, i| {
+-        d.selection_base = i * (d.c.block - 1);
++        d.selection_base = i * per;
+         try d.selectHold(ctx, it);
+     }
+ }
+@@ -128,9 +141,22 @@ pub fn traceSave(d: anytype, t: anytype, items: []const dr.Hold, contexts: []con
+ pub fn forward(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx) !void {
+     const c = d.c;
+     const e = d.e;
+-    const B = items.len * c.block;
++    // Causal DFlash2: row r attends only to 0..r, so frames with max_depth <= 3 need only a 4-row block.
++    const saved_block = d.active_block;
++    defer d.active_block = saved_block;
++    if (d.causal_trim and c.kind == .dflash2 and c.causal and c.block == 8) {
++        var max_depth: usize = 0;
++        var has_lanes = false;
++        for (items) |it| {
++            if (it.lanes != null) has_lanes = true;
++            max_depth = @max(max_depth, it.depth);
++        }
++        d.active_block = if (!has_lanes and max_depth <= 3) 4 else 8;
++    }
++    const blk = blockOf(d);
++    const B = items.len * blk;
+     const st = d.staged.bytes;
+-    try stage(c, items, contexts, st);
++    try stageBlock(c, blk, items, contexts, st);
+     for (contexts) |ctx| {
+         ctx.held_n = 0;
+         ctx.grown = 0;
+@@ -138,17 +164,18 @@ pub fn forward(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx)
+     errdefer cuda.completion.drain(e.d, e.stream, "a failed DFlash frame did not drain before its pinned staging was reused");
+     try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(d.ids, st.ptr, B * 4, e.stream.handle), "cuMemcpyHtoDAsync");
+     try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(d.segments, st.ptr + segments_at, items.len * @sizeOf(Segment), e.stream.handle), "cuMemcpyHtoDAsync");
+-    const rows = items.len * (c.block - 1);
++    const rows = items.len * (blk - 1);
+     const mixed = mixedHeadPath(d, contexts);
+     const spanned = try draft.graphs.hold(d, items.len, contexts, narrow(contexts), kernels);
+     if (!mixed) try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(st.ptr + words_at, d.words, rows * lp_words * 4, e.stream.handle), "cuMemcpyDtoHAsync");
+     try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(st.ptr + hp_at, d.hp, rows * c.rank * 2, e.stream.handle), "cuMemcpyDtoHAsync");
+     try e.stream.synchronize();
++    const first_n = shortlistOf(d);
+     if (spanned != null or mixed) for (contexts, 0..) |ctx, i| if (spanned != null or !ctx.wide) {
+-        for (0..c.block - 1) |r| {
+-            const row = i * (c.block - 1) + r;
++        for (0..blk - 1) |r| {
++            const row = i * (blk - 1) + r;
+             const w = std.mem.bytesAsSlice(u32, st[words_at + row * lp_words * 4 ..][0 .. lp_words * 4]);
+-            for (w[2..][0..c.topk]) |*id| id.* = columnId(id.*);
++            for (w[2..][0..c.topk]) |*id| id.* = columnIdFor(id.*, first_n);
+         }
+     };
+     try publish(d, items, contexts);
+@@ -158,7 +185,8 @@ pub fn forward(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx)
+ fn kernels(d: anytype, streams: usize, contexts: []const *draft.Ctx) !?u64 {
+     const c = d.c;
+     const e = d.e;
+-    const B = streams * c.block;
++    const blk = blockOf(d);
++    const B = streams * blk;
+     try e.embed(d.ids, d.h, B, 0);
+     for (d.w.layers, 0..) |l, i| {
+         try d.norm(d.h, l.input_norm, d.x, B);
+@@ -173,24 +201,25 @@ fn kernels(d: anytype, streams: usize, contexts: []const *draft.Ctx) !?u64 {
+         try d.norm(d.h2, l.post_norm, d.x, B);
+         try d.projAgain(l.mlp_conv, d.x, d.dyn, B);
+         try conv(d, d.x, l.mlp_base, 0, d.xin, B, 0);
+-        try d.projManySums(&.{ l.gate, l.up }, d.xin, &.{ d.gate, d.up }, B, true);
++        try d.projMany(&.{ l.gate, l.up }, d.xin, &.{ d.gate, d.up }, B);
+         try e.run(e.fns.mlp_act, .{ (B * c.intermediate + 1023) / 1024, 1, 1 }, .{ 256, 1, 1 }, .{ d.gate, d.up, d.act, @as(c_longlong, @intCast(B * c.intermediate)), @as(u64, 0), @as(c_int, @intCast(c.intermediate)), d.xs });
+         try d.projAgain(l.down, d.act, d.o, B);
+         try conv(d, d.o, l.mlp_base, d.h2, d.h, B, 1);
+     }
+-    const rows = streams * (c.block - 1);
++    const rows = streams * (blk - 1);
+     var masked = d.h + c.hidden * 2;
+     if (streams > 1) {
+-        try e.run(d.fns.mask_rows, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ d.h, d.h2, @as(c_int, @intCast(c.hidden)), @as(c_int, @intCast(c.block)) });
++        try e.run(d.fns.mask_rows, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ d.h, d.h2, @as(c_int, @intCast(c.hidden)), @as(c_int, @intCast(blk)) });
+         masked = d.h2;
+     }
+     try d.norm(masked, d.w.final_norm, d.x, rows);
+     const mixed = mixedHeadPath(d, contexts);
+-    const spanned = if (mixed) blk: {
++    const spanned = if (mixed) blk_m: {
+         try mixedHead(d, contexts, d.staged.bytes);
+-        break :blk null;
++        break :blk_m null;
+     } else try logitsOf(d, contexts, d.x, d.logits, rows);
+-    if (!mixed) try e.draws.topkRows(e.stream, spanned orelse d.logits, if (spanned != null) span_width else c.vocab, @intCast(c.topk), d.parts, d.words, rows);
++    const sp_w = spanWidthFor(shortlistOf(d));
++    if (!mixed) try e.draws.topkRows(e.stream, spanned orelse d.logits, if (spanned != null) sp_w else c.vocab, @intCast(c.topk), d.parts, d.words, rows);
+     try d.proj(d.w.selector, d.x, d.hp, rows);
+     return spanned;
+ }
+@@ -242,9 +271,10 @@ pub fn rebuildProjectionSums(d: anytype, x: u64, rows: usize) !void {
+ pub fn mixedHead(d: anytype, contexts: []const *draft.Ctx, st: []u8) !void {
+     const e = d.e;
+     const c = d.c;
+-    const per = c.block - 1;
++    const per = blockOf(d) - 1;
+     const input_bytes = per * c.hidden * 2;
+     const word_bytes = per * lp_words * 4;
++    const sp_w = spanWidthFor(shortlistOf(d));
+     for ([_]bool{ false, true }) |wide| {
+         var indices: [max_streams]usize = undefined;
+         const group = headGroup(contexts, wide, &indices);
+@@ -252,7 +282,7 @@ pub fn mixedHead(d: anytype, contexts: []const *draft.Ctx, st: []u8) !void {
+         const rows = group.len * per;
+         try rebuildProjectionSums(d, d.h2, rows);
+         const spanned = if (wide) try full(d, d.h2, d.logits, rows) else try head(d, d.h2, d.logits, rows);
+-        try e.draws.topkRows(e.stream, spanned orelse d.logits, if (spanned != null) span_width else c.vocab, @intCast(c.topk), d.parts, d.words, rows);
++        try e.draws.topkRows(e.stream, spanned orelse d.logits, if (spanned != null) sp_w else c.vocab, @intCast(c.topk), d.parts, d.words, rows);
+         for (group, 0..) |i, at| try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(st.ptr + words_at + i * word_bytes, d.words + at * word_bytes, word_bytes, e.stream.handle), "cuMemcpyDtoHAsync");
+     }
+ }
+@@ -389,11 +419,29 @@ test "DFlash mixed EXL3 head projects both spans and restores reversed stream or
+ 
+ /// A lane stream's prompt and reply tokens since the last scan: one outside the spans marks the stream wide.
+ pub fn scan(ctx: *draft.Ctx, toks: []const u32) void {
+-    if (!ctx.wide) for (toks[@min(ctx.scanned, toks.len)..]) |t| if (t >= spans[0][1] and t < spans[1][0]) {
+-        ctx.wide = true;
+-        break;
+-    };
+-    ctx.scanned = toks.len;
++    scanFor(ctx, toks, spans[0][1], false);
++}
++
++/// FR-Spec/VocabTrim scan: strict 1-token widen when !rate_mode, else widen only when >=12.5% (and >=16 tokens) fall outside.
++pub fn scanFor(ctx: *draft.Ctx, toks: []const u32, first_n: usize, rate_mode: bool) void {
++    if (!ctx.wide) {
++        const start = @min(ctx.scanned, toks.len);
++        for (toks[start..]) |t| {
++            if (t >= first_n and t < spans[1][0]) {
++                if (!rate_mode) {
++                    ctx.wide = true;
++                    break;
++                }
++                ctx.seen_outside += 1;
++            }
++        }
++        ctx.scanned = toks.len;
++        if (rate_mode and ctx.scanned >= 16 and ctx.seen_outside * 8 >= ctx.scanned) {
++            ctx.wide = true;
++        }
++    } else {
++        ctx.scanned = toks.len;
++    }
+ }
+ 
+ /// The rows' draft logits of x into `logits`: over the spans when every stream keeps to them (the packed rows).
+@@ -403,7 +451,11 @@ pub fn logitsOf(d: anytype, contexts: []const *draft.Ctx, x: u64, logits: u64, r
+ 
+ /// A top-k column's token id: past the first span, the tail's.
+ pub fn columnId(column: u32) u32 {
+-    return if (column >= spans[0][1]) column + @as(u32, @intCast(spans[1][0] - spans[0][1])) else column;
++    return columnIdFor(column, spans[0][1]);
++}
++
++pub fn columnIdFor(column: u32, first_n: usize) u32 {
++    return if (column >= first_n) column + @as(u32, @intCast(spans[1][0] - first_n)) else column;
+ }
+ 
+ /// The column split and id shift a kernel maps spanned columns with (0: the whole head, ids are columns).
+@@ -433,45 +485,47 @@ pub fn x3Views(q: cuda.exl3.Weight) !struct { first: cuda.exl3.Weight, tail: cud
+ /// The rows' draft logits over the spans' columns, packed in d.logits after the two projections (null: not this head).
+ fn head(d: anytype, x: u64, logits: u64, rows: usize) !?u64 {
+     const e = d.e;
++    const first_n = shortlistOf(d);
++    const sp_w = spanWidthFor(first_n);
+     // the head's first span and the whole tiles holding its tail span, as views of the stored matrix
+     const first: layers.Proj, const tail: layers.Proj, const tail_at: usize = switch (e.head) {
+         .a4 => |q| blk: {
+-            if (q.n != spans[1][1] or q.k % 64 != 0) return full(d, x, logits, rows);
++            if (q.n != spans[1][1] or q.k % 64 != 0 or first_n > spans[0][1] or first_n % 64 != 0) return full(d, x, logits, rows);
+             break :blk .{
+-                .{ .a4 = .{ .w = q.w, .s = q.s, .b = q.b, .n = spans[0][1], .k = q.k, .npad = q.npad } },
++                .{ .a4 = .{ .w = q.w, .s = q.s, .b = q.b, .n = first_n, .k = q.k, .npad = q.npad } },
+                 .{ .a4 = .{ .w = q.w + tail_tile * q.k / 2, .s = q.s + tail_tile * 2, .b = q.b + tail_tile * 2, .n = q.n - tail_tile, .k = q.k, .npad = q.npad } },
+                 tail_tile,
+             };
+         },
+         .x3 => |q| blk: {
+-            if (q.n != spans[1][1] or q.k % 128 != 0) return full(d, x, logits, rows);
++            if (q.n != spans[1][1] or q.k % 128 != 0 or first_n != spans[0][1]) return full(d, x, logits, rows);
+             const v = try x3Views(q);
+             break :blk .{ .{ .x3 = v.first }, .{ .x3 = v.tail }, x3_tail_at };
+         },
+         .ql => |w| blk: {
+-            if (!ql_span.enabled()) return full(d, x, logits, rows);
+-            const v = ql_span.views(w, spans[0][1], tail_tile, spans[1][1]) orelse return full(d, x, logits, rows);
++            if (!ql_span.enabled() or first_n > spans[0][1]) return full(d, x, logits, rows);
++            const v = ql_span.views(w, first_n, tail_tile, spans[1][1]) orelse return full(d, x, logits, rows);
+             break :blk .{ .{ .ql = v.first }, .{ .ql = v.tail }, tail_tile };
+         },
+         .tfq3 => |q| blk: {
+-            if (q.n != spans[1][1] or q.k % 128 != 0) return full(d, x, logits, rows);
++            if (q.n != spans[1][1] or q.k % 128 != 0 or first_n > spans[0][1] or first_n % 128 != 0) return full(d, x, logits, rows);
+             const tfq3_tail_at: u32 = @intCast(spans[1][0] / 128 * 128);
+-            const first_w = q.sliceRows(0, @intCast(spans[0][1])) catch return full(d, x, logits, rows);
++            const first_w = q.sliceRows(0, @intCast(first_n)) catch return full(d, x, logits, rows);
+             const tail_w = q.sliceRows(tfq3_tail_at, @intCast(spans[1][1] - tfq3_tail_at)) catch return full(d, x, logits, rows);
+             break :blk .{ .{ .tfq3 = first_w }, .{ .tfq3 = tail_w }, tfq3_tail_at };
+         },
+         .tfq5 => |q| blk: {
+-            if (q.n != spans[1][1] or q.k % 128 != 0) return full(d, x, logits, rows);
++            if (q.n != spans[1][1] or q.k % 128 != 0 or first_n > spans[0][1] or first_n % 128 != 0) return full(d, x, logits, rows);
+             const tfq5_tail_at: u32 = @intCast(spans[1][0] / 128 * 128);
+-            const first_w = q.sliceRows(0, @intCast(spans[0][1])) catch return full(d, x, logits, rows);
++            const first_w = q.sliceRows(0, @intCast(first_n)) catch return full(d, x, logits, rows);
+             const tail_w = q.sliceRows(tfq5_tail_at, @intCast(spans[1][1] - tfq5_tail_at)) catch return full(d, x, logits, rows);
+             break :blk .{ .{ .tfq5 = first_w }, .{ .tfq5 = tail_w }, tfq5_tail_at };
+         },
+         .an, .bf => return full(d, x, logits, rows),
+     };
+     const tail_n = spans[1][1] - tail_at;
+-    const a = logits; // rows x 98,304, then rows x the tail's columns, then the packed rows x 98,592
+-    const b = a + rows * spans[0][1] * 2;
++    const a = logits; // rows x first_n, then rows x the tail's columns, then the packed rows x sp_w
++    const b = a + rows * first_n * 2;
+     const out = b + rows * tail_n * 2;
+     if (e.affine.pdl and first == .a4 and tail == .a4) {
+         try e.projManySums(&.{ first, tail }, x, d.xs, &.{ a, b }, rows, false, 0);
+@@ -481,8 +535,8 @@ fn head(d: anytype, x: u64, logits: u64, rows: usize) !?u64 {
+     }
+     const skip = spans[1][0] - tail_at;
+     const copies = [2]cuda.abi.Memcpy2D{
+-        .{ .src = a, .src_pitch = spans[0][1] * 2, .dst = out, .dst_pitch = span_width * 2, .width = spans[0][1] * 2, .height = rows },
+-        .{ .src = b + skip * 2, .src_pitch = tail_n * 2, .dst = out + spans[0][1] * 2, .dst_pitch = span_width * 2, .width = (tail_n - skip) * 2, .height = rows },
++        .{ .src = a, .src_pitch = first_n * 2, .dst = out, .dst_pitch = sp_w * 2, .width = first_n * 2, .height = rows },
++        .{ .src = b + skip * 2, .src_pitch = tail_n * 2, .dst = out + first_n * 2, .dst_pitch = sp_w * 2, .width = (tail_n - skip) * 2, .height = rows },
+     };
+     for (&copies) |*m| try e.d.check(e.d.api.cuMemcpy2DAsync_v2(m, e.stream.handle), "cuMemcpy2DAsync");
+     return out;
+diff --git a/zig/src/families/qwen3_5/cuda_draft_graphs.zig b/zig/src/families/qwen3_5/cuda_draft_graphs.zig
+index 3374fbe3b..b4175051f 100644
+--- a/zig/src/families/qwen3_5/cuda_draft_graphs.zig
++++ b/zig/src/families/qwen3_5/cuda_draft_graphs.zig
+@@ -15,7 +15,7 @@ pub fn statsEnabled() bool {
+     return platform.environment.read(bool, "TF_QWEN_GRAPH_STATS", false) catch false;
+ }
+ 
+-const HoldKey = struct { streams: u8, narrow: bool, projection_role: u8, width_mask: u128 };
++const HoldKey = struct { streams: u8, narrow: bool, projection_role: u8, block: u8 = 0, width_mask: u128 };
+ const Hold = struct { exec: graph.Exec, spanned: ?u64 };
+ 
+ const Count = struct { captured: usize = 0, replayed: usize = 0, eager: usize = 0, key_miss: usize = 0, eviction: usize = 0, width_not_graphable: usize = 0 };
+@@ -114,6 +114,9 @@ pub fn absorbRows(d: anytype, ctx: anytype, ring: u64, start: u64, rows: usize,
+         if (e.affine.pdl) {
+             try d.projManySums(&.{ l.k, l.v }, d.thn, &.{ d.kabs, d.vabs }, rows, false);
+             try e.run(d.fns.norm_rope, .{ rows * c.kv_heads, 1, 1 }, .{ 32, 1, 1 }, ropeArgs(d, l.k_norm, start));
++        } else if (e.affine.split != null and rows <= 16) {
++            try d.projManyAgain(&.{ l.k, l.v }, d.thn, &.{ d.kabs, d.vabs }, rows);
++            try e.run(d.fns.norm_rope, .{ rows * c.kv_heads, 1, 1 }, .{ 32, 1, 1 }, ropeArgs(d, l.k_norm, start));
+         } else {
+             try d.projAgain(l.k, d.thn, d.kabs, rows);
+             try e.run(d.fns.norm_rope, .{ rows * c.kv_heads, 1, 1 }, .{ 32, 1, 1 }, ropeArgs(d, l.k_norm, start));
+@@ -203,14 +206,14 @@ pub fn absorb(d: anytype, ctx: anytype, ring: u64, start: u64, rows: usize, rs:
+     try a.exec.launchOn(d.e.stream);
+     return true;
+ }
+-/// The launches and captured host-copy destinations vary with every stream's width class.
+-fn holdKey(streams: usize, contexts: anytype, narrow: bool, projection_role: u8) !HoldKey {
++/// The launches and captured host-copy destinations vary with every stream's width class and active block.
++fn holdKey(streams: usize, contexts: anytype, narrow: bool, projection_role: u8, block: usize) !HoldKey {
+     if (streams != contexts.len or streams > 128) return error.BadDraftGraph;
+     var width_mask: u128 = 0;
+     for (contexts, 0..) |ctx, i| {
+         if (ctx.wide) width_mask |= @as(u128, 1) << @intCast(i);
+     }
+-    return .{ .streams = @intCast(streams), .narrow = narrow, .projection_role = projection_role, .width_mask = width_mask };
++    return .{ .streams = @intCast(streams), .narrow = narrow, .projection_role = projection_role, .block = @intCast(block), .width_mask = width_mask };
+ }
+ 
+ /// Eight resident variants per stream count bound graph memory; a ninth evicts one.
+@@ -231,11 +234,12 @@ fn boundHolds(g: *Graphs, streams: u8) ?HoldKey {
+ 
+ /// A hold frame's kernels from their graph, keyed by what changes them; returns the packed logits when spanned.
+ pub fn hold(d: anytype, streams: usize, contexts: anytype, narrow: bool, comptime body: anytype) !?u64 {
++    const blk = if (@hasDecl(@TypeOf(d.*), "activeBlock")) d.activeBlock() else d.c.block;
+     if (!live(d)) {
+-        if (d.graphs.stats.on) try d.graphs.stats.note(d.gpa, try holdKey(streams, contexts, narrow, @backingInt(d.projection_role)), "eager");
++        if (d.graphs.stats.on) try d.graphs.stats.note(d.gpa, try holdKey(streams, contexts, narrow, @backingInt(d.projection_role), blk), "eager");
+         return body(d, streams, contexts);
+     }
+-    const key = try holdKey(streams, contexts, narrow, @backingInt(d.projection_role));
++    const key = try holdKey(streams, contexts, narrow, @backingInt(d.projection_role), blk);
+     if (d.graphs.holds.get(key)) |h| {
+         try d.graphs.stats.note(d.gpa, key, "replayed");
+         try h.exec.launchOn(d.e.stream);
+diff --git a/zig/src/families/qwen3_5/cuda_draft_support.zig b/zig/src/families/qwen3_5/cuda_draft_support.zig
+index c2239e0d6..7e51f37a8 100644
+--- a/zig/src/families/qwen3_5/cuda_draft_support.zig
++++ b/zig/src/families/qwen3_5/cuda_draft_support.zig
+@@ -33,6 +33,7 @@ pub const Ctx = struct {
+     trace_snapshot: trace.Snapshot((engine.most_window + 1) * lanes.draft_tree.branch) = .{},
+     // the stream's tokens draft_frame has read, and whether one lay outside its spans (then drafts take the whole head)
+     scanned: usize = 0,
++    seen_outside: usize = 0,
+     wide: bool = false,
+ };
+ pub fn fullHeadEnabled() bool {
+-- 
+2.53.0.windows.3
+

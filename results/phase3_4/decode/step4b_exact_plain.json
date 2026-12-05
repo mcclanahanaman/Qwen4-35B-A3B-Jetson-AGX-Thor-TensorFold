@@ -1,0 +1,148 @@
+{
+  "label": "exact_plain",
+  "model": "qwen4-35b-a3b",
+  "C1": {
+    "median_decode_tps": 43.15,
+    "median_total_tps": 42.66,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 69,
+        "completion_tokens": 256,
+        "ttft_ms": 92.08,
+        "gen_ms": 5925.83,
+        "wall_ms": 6017.9,
+        "decode_tps": 43.03,
+        "total_tps": 42.54,
+        "preview": "The user wants a complete, production-quality Python implementation of a thread-"
+      },
+      {
+        "prompt_tokens": 69,
+        "completion_tokens": 256,
+        "ttft_ms": 92.34,
+        "gen_ms": 5893.36,
+        "wall_ms": 5985.7,
+        "decode_tps": 43.27,
+        "total_tps": 42.77,
+        "preview": "The user wants a complete, production-quality Python implementation of a thread-"
+      }
+    ]
+  },
+  "C1_hi": {
+    "median_decode_tps": 43.0,
+    "median_total_tps": 42.5,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 74,
+        "completion_tokens": 256,
+        "ttft_ms": 92.72,
+        "gen_ms": 5930.39,
+        "wall_ms": 6023.11,
+        "decode_tps": 43.0,
+        "total_tps": 42.5,
+        "preview": "The user wants a clean Python file using dataclasses for an order management sys"
+      },
+      {
+        "prompt_tokens": 74,
+        "completion_tokens": 256,
+        "ttft_ms": 93.4,
+        "gen_ms": 5930.73,
+        "wall_ms": 6024.13,
+        "decode_tps": 43.0,
+        "total_tps": 42.5,
+        "preview": "The user wants a clean Python file using dataclasses for an order management sys"
+      }
+    ]
+  },
+  "P1": {
+    "median_decode_tps": 42.08,
+    "median_total_tps": 41.72,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 62,
+        "completion_tokens": 256,
+        "ttft_ms": 76.31,
+        "gen_ms": 6057.44,
+        "wall_ms": 6133.74,
+        "decode_tps": 42.1,
+        "total_tps": 41.74,
+        "preview": "The user asks for a technical explanation of architecture and memory-bandwidth t"
+      },
+      {
+        "prompt_tokens": 62,
+        "completion_tokens": 256,
+        "ttft_ms": 76.83,
+        "gen_ms": 6064.13,
+        "wall_ms": 6140.97,
+        "decode_tps": 42.05,
+        "total_tps": 41.69,
+        "preview": "The user wants a detailed technical explanation of architecture and memory-bandw"
+      }
+    ]
+  },
+  "Rust256": {
+    "median_decode_tps": 43.11,
+    "median_total_tps": 42.75,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 54,
+        "completion_tokens": 256,
+        "ttft_ms": 73.46,
+        "gen_ms": 5911.23,
+        "wall_ms": 5984.69,
+        "decode_tps": 43.14,
+        "total_tps": 42.78,
+        "preview": "The user wants a concise Rust implementation of a lock-free SPSC ring buffer wit"
+      },
+      {
+        "prompt_tokens": 54,
+        "completion_tokens": 256,
+        "ttft_ms": 73.17,
+        "gen_ms": 5918.59,
+        "wall_ms": 5991.76,
+        "decode_tps": 43.08,
+        "total_tps": 42.73,
+        "preview": "The user wants a concise Rust implementation of a lock-free SPSC ring buffer wit"
+      }
+    ]
+  },
+  "C4": {
+    "median_agg_decode_tps": 128.88,
+    "median_agg_total_tps": 124.65,
+    "runs": [
+      {
+        "wall_ms": 8297.08,
+        "total_tokens": 1024,
+        "agg_total_tps": 123.42,
+        "agg_decode_tps": 127.53
+      },
+      {
+        "wall_ms": 8134.47,
+        "total_tokens": 1024,
+        "agg_total_tps": 125.88,
+        "agg_decode_tps": 130.22
+      }
+    ]
+  },
+  "P4": {
+    "median_agg_decode_tps": 122.63,
+    "median_agg_total_tps": 119.17,
+    "runs": [
+      {
+        "wall_ms": 8631.18,
+        "total_tokens": 1024,
+        "agg_total_tps": 118.64,
+        "agg_decode_tps": 122.07
+      },
+      {
+        "wall_ms": 8554.46,
+        "total_tokens": 1024,
+        "agg_total_tps": 119.7,
+        "agg_decode_tps": 123.2
+      }
+    ]
+  }
+}
