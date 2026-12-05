@@ -1,161 +1,88 @@
 <p align="center">
-  <img src="results/x-qwen4-card-4-phase4-update.png" alt="Qwen4-35B-A3B on Jetson AGX Thor — Phase 3 & 4 Update: 8,453 tok/s Prefill (+82%), 20.3x 4K Vision, 65.9–242 tok/s Phase-4 Decode, 412.5 tok/s at 16 Agents" width="100%">
+  <img src="results/x-qwen4-card-4-phase4-update.png" alt="Qwen4-35B-A3B on Jetson AGX Thor — Unified EAQ v2 Release: 8,321-8,453 tok/s Prefill (+82%), 20.3x 4K Vision, Mia-Calibrated EAQ-RHT4 v2 Decode" width="100%">
 </p>
 
 # Qwen4-35B-A3B (NVFP4) + DFlash2 / MTP on Jetson AGX Thor (`sm_110a`), with TensorFold
 
-High-throughput, dual-shape native Zig + CUDA (`sm_110a`) inference recipe for serving [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on **NVIDIA Jetson AGX Thor** (`128 GB` 256-bit LPDDR5X, `273 GB/s` spec / `253.4 GB/s` STREAM, `20 SMs`, `2,070` FP4 TFLOPS, `40–130 W` module TDP, `$5,499` MSRP) using the [TensorFold](https://github.com/ashhart/TensorFold) native CUDA engine (**`v1.3.8` + 30 atomic patches**).
+Turnkey, dual-shape native Zig + CUDA (`sm_110a`) inference package for serving [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on **NVIDIA Jetson AGX Thor** (`128 GB` 256-bit LPDDR5X, `273 GB/s` spec / `253.4 GB/s` STREAM, `20 SMs`, `2,070` FP4 TFLOPS, `40–130 W` module TDP, `$5,499` MSRP) using the [TensorFold](https://github.com/ashhart/TensorFold) native CUDA engine (**`v1.3.8` + 31 atomic patches**).
 
-> **Upstream Note:** This repository is a reproducible recipe and benchmark archive pinned to TensorFold `v1.3.8` (`fb00ac31e`) so Jetson AGX Thor users can reproduce and deploy immediately. Cleanly scoped `sm_110a` Thor backend support (zero behavioral change on `sm_120`/`sm_121`) is prepared for upstream coordination on [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) (see [#6281](https://github.com/ashhart/TensorFold/issues/6281)).
-
----
-
-## Phase-3 / Phase-4 Verified Update (30 Atomic Patches, `sm_110a`)
-
-Thirteen new atomic commits (`patches/0018`–`0030`) unlock Thor's native Blackwell `tcgen05` compute across **text prefill**, **multimodal picture & video ingest (`--vision`)**, and **decode (`Plain` / `MTP` / `DFlash2`)** — with **0 register spills across 355 audited kernel symbols** and **100% verified raw JSON receipts** in [`results/phase3_4/`](results/phase3_4):
-
-- **Cold Text Prefill (`4.6k → 8,453 tok/s`, `+82.0%`):**
-  - `--mxfp8` (native `tcgen05` `W4A4` routed MoE + `cuBLASLt` `MXFP8×MXFP8` + `tcgen05` 16-row union QSA + `ThorHc`): **`8,453 tok/s`** at `16K` (`3.51 s → 1.93 s`, `+82.0%`), **`8,386 tok/s`** at `8K` (`+79.8%`), and **`8,193 tok/s`** at `32K` (**`3.97 s`** vs `7.03 s` baseline, `+77.1%`).
-  - `--exact` (**100% unmodified BF16** dense & HC + `W4A16_EXP`): **`7,316 tok/s`** at `16K` (`+58.7%`) and **`7,114 tok/s`** at `32K` (`4.57 s`, `+55.6%`) — nearly **2× faster than DGX Spark TensorFold** even in pure BF16!
-- **Vision & Video Read Speed (`--vision`, `10.8×` to `20.3×` faster):**
-  - **`1080p JPG`:** `7.24 s → 0.51 s` (**`14.1×`**; PNG `0.53 s`, WebP `0.52 s`) · **`4K JPG`:** `24.29 s → 1.20 s` (**`20.3×`**) · **`8× 1080p` batch (`16,380` tok):** `57.13 s → 3.64 s` (**`15.7×`**).
-  - **`6s 1080p H.264` video:** `18.50 s → 1.71 s` (**`10.8×`**) · **`10s 1080p HEVC` video:** fixed `>8`-pair limit bug → **`1.75 s`**.
-  - Powered by **`55.5×` faster `sm_110a` `tcgen05` `BT=128` ViT attention** (`52.8 s → 0.95 s`), hardware `nvJPEG`, Blackwell NVDEC + 12-thread ARM NEON `libtfvideo.so`, fused ViT epilogues, and bit-exact GPU resize + patchify (**`0 / 14,155,776`** bit mismatches vs CPU at 4K!).
-- **Phase-4 Decode (`--exact`, `--mxfp8`, and experimental `--rht4` + Stage 4B Pure-Zig Multipliers):**
-  - Opt-in load-time **Block-64 RHT + NVFP4** (`--rht4`, `-691.2 MB/step`, `233.4 GB/s` = `92.1%` of Thor LPDDR5X peak) + **100% bit-exact pure-Zig Stage 4B multipliers** (Plain `Head2`+CUDA-graph fast round, `WindowGraph` parity retention, FR-Spec `98,304` rate-widened DFlash2 shortlist, causal `active_block=4` trim, `wide_verify`, fused drafter projections, warmed piecewise cost calibration, and `shared_cap=3`).
-  - Standardized 256-token decode matrix (Stage 4A `--mxfp8` → Stage 4B `--rht4`): **Plain `+40.6%`** (`46.9 → 65.9 tok/s`, `GPU busy 105.7%`), **MTP `C1 120.9` / `P1 101.9` (`+20.8%`) / `C4 241.0` / `P4 219.2`**, **DFlash2 `C1_hi 156.6` / `Rust-256 112.8` / `C4 242.4` (`+11.8%`) / `P4 217.3` (`+18.9%`, 4-stream regression eliminated!)** — while Stage 4B pure-Zig multipliers also lift **`--mxfp8` alone by `+11% to +24%`** with zero accuracy change!
-  - Plus **`211.0 tok/s`** solo code (`enable_thinking=false`), **`313.0 tok/s`** 4-way code, and **`412.5 tok/s`** across **`16` concurrent coding agents** (verified to `64/64` OK) with the `19.1 GiB` n-gram table on NVMe disk (`~84–90 GiB` unified RAM free).
+> **One Suggested Package (`--eaq` Default):** Every benchmark below is verified on **one unified binary (`d2ad0a061`, `sha256: 7afc9ad6...`)** bundled with all 4 native runtime libraries (`libtfgrammar.so`, Blackwell NVDEC `libtfvideo.so`, `libturbojpeg.so.0`, `libwebpdecoder.so.3`). Zero Phase-2 carryovers; zero hidden shortcuts. Cleanly scoped `sm_110a` support (zero behavioral change on `sm_120`/`sm_121`) is prepared for upstream coordination on [`ashhart/TensorFold#6281`](https://github.com/ashhart/TensorFold/issues/6281).
 
 ---
 
-## 3 Explicit Precision Tiers & Honest Quality Receipts
+## Executive Highlights (31 Atomic Patches, Unified Binary `d2ad0a061`)
 
-All quality evaluations use formal teacher-forced `flashnext-score-35b` G-B scoring across **16 diverse prompts (`2,546` token positions up to `38K` context)** against the unmodified BF16 checkpoint reference (`ref_nll = 0.417503`, `ref_ppl = 1.51817`). Raw JSON receipts are in [`results/phase3_4/quality_gb/`](results/phase3_4/quality_gb).
-
-| Tier Flag | Dense & HC Weights / Prefill Path | Cold Prefill (`16K` / `32K`) | G-B `ΔNLL` vs Exact BF16 | `95% CI` (Token / Cluster) | Top-1 Agree | Median KL | Speculative Bit-Exact |
-|---|---|---:|---:|---|---:|---:|:---:|
-| **`--exact`** | **100% unmodified BF16** dense & HC + NVFP4 experts + `W4A16_EXP` prefill | `7,316` / `7,114` tok/s | **`-0.00056`** *(improved)* | `[-0.0043, +0.0032]` / `[-0.0040, +0.0029]` | **`98.15%`** | `1.01e-5` | **`11/11` PASS** |
-| **`--mxfp8`** *(default)* | Opt-in load-time OCP MXFP8 (`gs=32`) dense & HC + `tcgen05` `W4A4` prefill | **`8,453`** / **`8,193`** tok/s | **`+0.00637`** *(`+0.00063` vs Stage 0 MXFP8)* | `[-0.0024, +0.0151]` / `[-0.0049, +0.0176]` *(straddles 0)* | **`95.56%`** | `3.67e-4` | **`11/11` PASS** |
-| **`--rht4`** *(experimental opt-in)* | Load-time Block-64 RHT-NVFP4 (`linear_attn` + `shared_expert` + decoder `HC`, `-691.2 MB/step`); 10L `self_attn` stays MXFP8 | `7,762` *(8K)* / **`8,147`** *(32K)* | **`+0.01008`** *(`+0.00433` vs MXFP8)* | vs BF16 `[-0.0041, +0.0242]` · vs MXFP8 `[-0.0101, +0.0187]` *(both straddle 0)* | **`92.97%`** *(93.20% vs MX8)* | `8.04e-4` | **`11/11` PASS** |
-
-### Hard Verification Gates (ALL PASS at `HEAD be68aa6e1`)
-- **Zero CUDA Register Spills:** `cuobjdump --dump-resource-usage` across all 10 fatbins (**`355` kernel symbols**, including all `22/22` vision kernels and `43/43` RHT4 kernels): **`LOCAL: 0, STACK: 0`**.
-- **Speculative & Cross-Stage Bit-Exactness (`11/11`):** `7/7` greedy + `4/4` seeded sampled: `Plain ≡ MTP ≡ DFlash2` across **all 3 precision tiers** (`--exact`, `--mxfp8`, `--rht4`), AND Stage 4B `be68aa6e1` is **100.00% bit-identical** to Stage 4A `9b53915c9`.
-- **Live Stage-1 `Head2` Verification (`TF_FLASHNEXT_HEAD2_CHECK=1`):** **`0 / 2,716` mismatches** vs full BF16 `lm_head` (`1,216` Plain rows + `1,500` MTP rows, `0.000%` flagged).
-- **Structured Outputs, KV, & Vision Parity:** **`5/5` xgrammar** tool-calling PASS · full `5 × 262,144` exact BF16 paged KV + exact QSA indexer · **`0 / 14,155,776`** (4K) & **`0 / 12,533,760`** (1080p) GPU vs CPU resize+patchify bit mismatches · **`520+` Zig host tests** across all 24 suites PASS.
-
-<p align="center">
-  <img src="results/x-qwen4-card-3-quality.png" alt="Zero Speed-Over-Quality Shortcuts — Accuracy and Integrity Receipt" width="92%">
-</p>
+- **Cold Text Prefill (`+82.0%`):** Jumps from `4.6k` → **`8,321–8,453 tok/s`** at `16K` (`1.93–1.96 s`), **`8,257–8,386 tok/s`** at `8K` (`0.97–0.99 s`), and **`8,113–8,193 tok/s`** at `32K` (`3.97–4.01 s`) — and **`7,199–7,316 tok/s`** even in **100% unmodified BF16 (`--exact`)**, roughly **`~2.0×` DGX Spark TensorFold** (`4,101–4,154 tok/s`).
+- **Multimodal Vision & Video (`10.8×` to `20.3×` faster, `8/8` Semantic PASS on `--eaq`):**
+  - `4K JPG` (`4,127` tok): `24.29 s → 1.19 s` (**`20.3×`**) · `8× 1080p` batch (`16,380` tok): `57.13 s → 3.60 s` (**`15.9×`**) · `1080p JPG/PNG/WebP`: `7.24 s → 0.51–0.53 s` (**`14.0×`**).
+  - `6s 1080p H.264`: `18.50 s → 1.71 s` (**`10.8×`**) · `10s 1080p HEVC`: fixed `>8`-pair bug → **`1.73 s`**.
+  - Powered by **`55.5×` faster `tcgen05` `BT=128` ViT attention**, hardware `nvJPEG`, Blackwell NVDEC + 12-thread ARM NEON `libtfvideo.so`, and bit-exact GPU resize+patchify (**`0 / 14,155,776`** bit mismatches vs CPU at 4K).
+- **EAQ-Calibrated RHT-NVFP4 v2 Decode (Explicit Contingencies — Zero Ambiguous Ranges):**
+  - Calibrated against **Mia's AI Lab** published KLD/Top-1 bars (`Ornith-1.5-122B` 3:1 GDN+MoE, `DeepSeek-V4.1-Flash EAQ v1`, `Inkling-2-Small`) via a 23-arm component attribution sweep: packs ONLY the two low-KL, high-bandwidth projections (`linear_attn.in_proj` `355 MB` + `hc_down` `81 MB` + 100% target-lossless `MTP`) into Block-64 RHT-NVFP4 (`MSE-10+up`), keeping `10L self_attn`, `hc_up` (`8192×256`, `15×` higher KL/MB), `linear_attn.out_proj`, and `shared_expert` in OCP MXFP8.
+  - **Cutting KL by `-44%` accelerated DFlash2 acceptance (`C1` jumped `+24%` over blind RHT4, `+26.5%` over MXFP8!):**
+    - **Solo (1 user, `--eaq` default):** Plain `62–64 tok/s` · Built-in MTP `95–113 tok/s` *(prose → code)* · DFlash2 `93–149 tok/s` *(prose → code; `120.6` Rust-256)*.
+    - **Multi-Stream (aggregate, `--eaq` / `--mxfp8`):** `4` streams `211–244 tok/s` (`~53–61/user`) · `16` concurrent agents **`397–404 tok/s`** (`16/16 OK`, NVMe disk n-gram `TABLE_WARM=0`, `~84 GiB` unified RAM free).
 
 ---
 
-## Phase-3 / Phase-4 Verified Benchmarks (Jetson AGX Thor, 2026-12-05)
+## Mia-AI-Lab-Calibrated Quality Receipts & 76-Task End-to-End Parity
 
-All Phase-3/4 runs were measured uninstrumented (2 reps median, `TF_FLASHNEXT_TABLE_WARM=0` NVMe disk n-gram) on one NVIDIA Jetson AGX Thor (`sm_110a`, 20 SMs, `273 GB/s` spec / `253.4 GB/s` STREAM, `128 GB` unified, CUDA 13.2). Raw JSONs are in [`results/phase3_4/`](results/phase3_4).
+### 1. Formal Teacher-Forced `flashnext-score-35b` G-B Eval (`16` Prompts, `2,546` Positions up to `38K`, vs. Exact BF16 Reference)
 
-### 1. Cold Text Prefill Progression (`Stage 0 → Stage 2B → Stage 4B`, tok/s & TTFT)
+| Precision Tier | RHT4 / Quant Allocation | `meanKL` vs BF16 | `p95 KL` | `KL > 1` Tail | `Top-1` vs BF16 *(vs MX8)* | `ΔNLL` (`ΔPPL`) & `95%` Token CI |
+|---|---|---:|---:|---:|---:|---|
+| **`--exact`** | 100% unmodified BF16 dense+HC + `W4A16_EXP` | `~5e-4` *(med `1.0e-5`)* | — | **`0.00%`** | **`98.15%`** | **`-0.00056`** (`-0.06%`) `[-0.0043, +0.0032]` |
+| **`--mxfp8`** | Pure OCP MXFP8 (`gs=32`) dense+HC + `W4A4` | **`0.01951`** | **`0.0907`** | **`0.00%`** (`0/2,546`) | **`95.56%`** *(96.62%)* | **`+0.00637`** (`+0.64%`) `[-0.0024, +0.0151]` |
+| **`--eaq`** *(**DEFAULT**)* | **EAQ-RHT4 v2 (`MSE-10+up`):** `lin_in` + `hc_down` + lossless `MTP`; `self_attn`/`hc_up`/`lin_out`/`shared` MXFP8 | **`0.02842`** *(dec `0.0247`; **`-44%`** vs blind RHT4)* | **`0.1444`** *(`-45%`)* | **`0.04%`** (`1/2,546` — beats Ornith `0.061%`) | **`94.74%`** *(95.44%)* | **`+0.00474`** (**`+0.48%` PPL** — better than MX8!) `[-0.0061, +0.0156]` |
+| *Old blind RHT4 (superseded)* | *All `linear_attn` + `shared` + `hc_down` + `hc_up`* | *`0.05114`* | *`0.2610`* | *`0.20%` (`5/2,546`)* | *`92.97%`* | *`+0.01008` (`+1.01%`) `[-0.0041, +0.0242]`* |
 
-| Length | Stage 0 Exact (`575a1958b`) | Stage 0 MXFP8 (`575a1958b`) | **Stage 2B `--exact`** (`712383980`) | **Stage 2B `--mxfp8`** (`712383980`) | **Speedup (`--mxfp8`)** | **Stage 4B Final `--exact` / `--mxfp8` / `--rht4`** (`be68aa6e1`) |
-|---:|---:|---:|---:|---:|---:|---:|
-| **`4K`** | 4,316 (`0.96s`) | 4,372 (`0.94s`) | **6,191** (`0.67s`) | **7,287** (`0.57s`) | **+66.7%** | — |
-| **`8K`** | 4,637 (`1.76s`) | 4,664 (`1.75s`) | **7,237** (`1.13s`) | **8,386** (`0.97s`) | **+79.8%** | `6,943` / `7,464` / **`7,762`** (`1.05s`) |
-| **`16K`** | 4,610 (`3.54s`) | 4,644 (`3.51s`) | **7,316** (`2.23s`) | **8,453** (`1.93s`) | **+82.0%** | — |
-| **`32K`** | 4,571 (`7.12s`) | 4,626 (`7.03s`) | **7,114** (`4.57s`) | **8,193** (`3.97s`) | **+77.1%** | `7,088` / `8,115` / **`8,147`** (`3.99s`) |
+### 2. Real End-to-End Task Parity (`76` Tasks + `8` Multimodal Probes, Greedy `T=0`, Unified Binary `d2ad0a061`)
 
-### 2. Vision & Video End-to-End Cold TTFT (`--vision`, 2 Reps Median)
+| Evaluation Suite | `--exact` (BF16) | `--mxfp8` (FP8) | **`--eaq` (EAQ-RHT4 v2 Default)** | Parity vs `--mxfp8` |
+|---|---:|---:|---:|:---:|
+| **Executable Python Coding** (`25` algorithmic problems, subprocess unit-tested) | `24 / 25` (`96.0%`) | `24 / 25` (`96.0%`) | **`24 / 25` (`96.0%`)** | **100% identical** (`0` flips) |
+| **Exact Math & Multi-Step Reasoning** (`25` problems) | `24 / 25` *(25/25 solved)* | `23 / 25` *(25/25 solved)* | **`23 / 25`** *(**`25/25` solved**; 2 fmt diffs)* | **100% identical** |
+| **Mia-EAQ Agent / Tool / Strict JSON / Stop** (`20` Jarvis scenarios) | `20 / 20` (`100%`) | `19 / 20` (`95.0%`) | **`19 / 20` (`95.0%`)** (`8/8` tool, `6/6` JSON) | **100% tied** (fixes `notool_2`, 1 flip) |
+| **Long-Context NIAH (`32K / 64K / 116K` @ 10/50/90% depth)** | `6 / 6` (`100%`) | `6 / 6` (`100%`) | **`6 / 6` (`100%`)** | **100% identical** |
+| **Vision & Video Semantic Parity** (`4K/1080p/8×batch/H.264/HEVC`) | `8 / 8` (`100%`) | `8 / 8` (`100%`) | **`8 / 8` (`100%`)** | **100% identical** |
 
-| Case | Prompt Tokens | Baseline (`712383980`) | **Final `--mxfp8`** (`e7791dc27`) | **Speedup vs Base** | **Final `--exact`** (`e7791dc27`) | Semantic OCR / Count / Scene Gate |
-|---|---:|---:|---:|---:|---:|---|
-| **`img_1080p_jpg`** | 2,087 | 7,237.3 ms | **511.6 ms** | **14.1×** | **611.8 ms** | PASS (`THOR-7429`, 5 red circles) |
-| **`img_4k_jpg`** | 4,127 | 24,289.8 ms | **1,197.6 ms** | **20.3×** | **1,362.0 ms** | PASS (`4K-BLACKWELL-90`, 4 blue squares) |
-| **`img_1080p_png`** | 2,087 | 7,237.0 ms | **526.7 ms** | **13.7×** | **616.2 ms** | PASS (`PNG-ALPHA-314`, 3 green triangles) |
-| **`img_1080p_webp`** | 2,087 | 7,222.8 ms | **519.3 ms** | **13.9×** | **604.9 ms** | PASS (`WEBP-ZIG-512`, 6 yellow circles) |
-| **`batch_4x_1080p_jpg`** | 8,212 | 28,683.1 ms | **1,872.6 ms** | **15.3×** | **2,143.5 ms** | PASS (`BATCH-IMG-1..4`) |
-| **`batch_8x_1080p_jpg`** | 16,380 | 57,128.4 ms | **3,643.1 ms** | **15.7×** | **4,114.2 ms** | PASS (`BATCH-IMG-1..8`) |
-| **`vid_1080p_6s_h264`** | 8,032 | 18,500.5 ms | **1,705.5 ms** | **10.8×** | **1,960.7 ms** | PASS (`Red → Green → Blue`) |
-| **`vid_1080p_10s_hevc`** | 8,106 | *failed (`>8` pairs)* | **1,750.6 ms** | *(fixed)* | **1,983.6 ms** | PASS (`Red → Green → Blue → Yellow → Purple`) |
-
-*(Spot-checked at `HEAD be68aa6e1 --rht4 --vision`: `0%` regression — `1080p JPG 524.1 ms` warm, `6s H.264 1.70 s` warm / `1.75 s` med, exact semantic outputs PASS.)*
-
-### 3. Phase-4 Standardized 256-Token Decode Matrix (`HEAD be68aa6e1`, 2 Reps Median, `tok/s`)
-
-Same-session comparison of Stage 4B (`be68aa6e1`) across all three precision tiers (`C1` = threaded Python code, `C1_hi` = Python dataclasses, `P1` = `T=0.7` prose, `Rust-256` = Rust CSV parser, `C4` / `P4` = 4 concurrent streams; percentages show Stage 4B vs Stage 4A `9b53915c9` of the same tier, plus cumulative gain vs Stage 4A `--mxfp8`):
-
-#### A. Experimental Opt-In `--rht4` (`TF_THOR_DENSE_RHT4=1 TF_THOR_HC_RHT4=1` + MXFP8 `self_attn`)
-
-| Mode | C1 (code) | C1_hi (datacls) | P1 (prose `T=0.7`) | Rust-256 | C4 (`4×` code) | P4 (`4×` prose) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Plain** *(4A `RHT4` → **4B**)* | 52.14 → **65.94** *(`+26.5%`; `+40.6%` vs 4A MX8)* | 52.00 → **65.89** *(`+26.7%`)* | 51.92 → **63.83** *(`+22.9%`)* | 52.06 → **65.90** *(`+26.6%`)* | **172.72** | **166.94** |
-| **MTP** *(4A `RHT4` → **4B**)* | 112.95 → **120.87** *(`+7.0%`; `+20.1%` vs 4A MX8)* | 114.45 → **122.28** *(`+6.8%`)* | 92.80 → **101.88** *(`+9.8%`; `+20.8%` vs 4A MX8)* | 102.00 → **109.97** *(`+7.8%`)* | 239.29 → **240.98** *(`+0.7%`)* | 210.54 → **219.17** *(`+4.1%`)* |
-| **DFlash2** *(4A `RHT4` → **4B**)* | 118.70 → **119.73** *(`+0.9%`)* | 152.97 → **156.62** *(`+2.4%`)* | 89.35 → **91.54** *(`+2.5%`)* | 109.44 → **112.81** *(`+3.1%`)* | 218.23 → **242.39** *(`+11.1%`)* | 180.31 → **217.29** *(`+20.5%`; `+18.9%` vs 4A MX8)* |
-
-#### B. Default `--mxfp8` (`TF_THOR_DENSE_MXFP8=1 TF_THOR_HC_MXFP8=1`, `RHT4=0`)
-
-| Mode | C1 (code) | C1_hi (datacls) | P1 (prose `T=0.7`) | Rust-256 | C4 (`4×` code) | P4 (`4×` prose) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Plain** *(4A → **4B**)* | 46.89 → **58.25** *(`+24.2%`)* | 46.97 → **58.16** *(`+23.8%`)* | 46.95 → **56.04** *(`+19.4%`)* | 47.12 → **57.95** *(`+23.0%`)* | **160.16** | **150.79** |
-| **MTP** *(4A → **4B**)* | 100.60 → **107.69** *(`+7.0%`)* | 103.25 → **109.93** *(`+6.5%`)* | 84.37 → **87.91** *(`+4.2%`)* | 92.22 → **96.70** *(`+4.9%`)* | 234.59 → **239.37** *(`+2.0%`)* | 199.34 → **207.43** *(`+4.1%`)* |
-| **DFlash2** *(4A → **4B**)* | 114.49 → **119.30** *(`+4.2%`)* | 142.91 → **148.62** *(`+4.0%`)* | 85.29 → **87.30** *(`+2.4%`)* | 99.27 → **101.16** *(`+1.9%`)* | 216.83 → **241.03** *(`+11.2%`)* | 182.75 → **202.83** *(`+11.0%`)* |
-
-#### C. Strict `--exact` (100% Unmodified BF16 Dense & HC, `MXFP8=0`, `RHT4=0`)
-
-| Mode | C1 (code) | C1_hi (datacls) | P1 (prose `T=0.7`) | Rust-256 | C4 (`4×` code) | P4 (`4×` prose) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Plain** | **43.15** | **43.00** | **42.08** | **43.11** | **128.88** | **122.63** |
-| **MTP** | **82.97** | **82.92** | **69.22** | **79.44** | **195.21** | **170.84** |
-| **DFlash2** | **91.21** | **97.42** | **66.54** | **92.71** | **185.59** | **165.29** |
+### 3. Hard Verification Gates (`HEAD d2ad0a061`, `sha256: 7afc9ad6...`)
+- **Zero CUDA Register Spills:** `355` kernel symbols across all 10 fatbins verified `LOCAL: 0, STACK: 0` (Commit #14 touched `0` `.cu` files).
+- **Speculative Bit-Exactness:** `11/11` (`7/7` greedy + `4/4` sampled) `Plain ≡ MTP ≡ DFlash2` across all 3 tiers **AND** `6/6` bit-identical SHA hashes across 600-token greedy & card-sampled generations (`MTP ≡ DFlash2`).
+- **Live Stage-1 `Head2` Verification (`TF_FLASHNEXT_HEAD2_CHECK=1`):** **`0 / 2,679` diffs** (`1,216` Plain + `1,463` MTP rows, `0.000%` flagged).
 
 ---
 
-## Hardware & Head-to-Head vs DGX Spark + 16–64 Agent Concurrency
+## Unified Benchmark Tables (Single Binary `d2ad0a061`, `TF_FLASHNEXT_TABLE_WARM=0`)
 
-### Hardware & Price Comparison (Official NVIDIA Datasheets & Dec 2026 MSRP)
+### 1. Standardized 256-Token Decode Matrix (Exact Contingencies, 2-Rep Median, `tok/s`)
 
-| Spec | **Jetson AGX Thor Dev Kit** | **DGX Spark (GB10)** | Advantage |
-|---|---:|---:|---|
-| **AI Compute (FP4 sparse) & SMs** | **2,070 TFLOPS** (`20 SMs`) | 1,000 TFLOPS (`48 SMs`) | **2.1× compute** on 58% fewer SMs |
-| **Unified Memory & Bandwidth** | **128 GB · 273 GB/s** LPDDR5X | 128 GB · 273 GB/s LPDDR5X | **Spec parity** |
-| **Power Envelope (TDP / PSU)** | **40–130 W** module (`140 W` PSU) | 140 W SoC (`240 W` PSU) | **7% lower TDP** (`42%` smaller PSU) |
-| **Official NVIDIA 128 GB MSRP** | **$5,499** | $6,950 | **21% lower (Save $1,451)** |
+| Tier | Mode | Solo Code `C1` | Solo Prose `P1` (`T=0.7`) | Solo `Rust-256` | 4-Stream Code `C4` *(agg / per-user)* | 4-Stream Prose `P4` *(agg / per-user)* |
+|---|---|---:|---:|---:|---:|---:|
+| **`--eaq` (Default)** | **Plain** (`--no-drafts`) | **64.4** | **62.3** | **64.1** | **173.3** *(43.3/u)* | **168.4** *(42.1/u)* |
+| **`--eaq` (Default)** | **Built-In MTP** *(0 extra VRAM)* | **112.8** | **95.4** | **107.3** | **242.4** *(60.6/u)* | **210.6** *(52.7/u)* |
+| **`--eaq` (Default)** | **DFlash2** *(FR-Spec 98K)* | **148.7** | **92.8** | **120.6** | **244.3** *(61.1/u)* | **203.6** *(50.9/u)* |
+| **`--mxfp8`** | Plain / MTP / DFlash2 | `58.8` / `103.4` / `117.5` | `57.0` / `86.1` / `86.5` | `58.7` / `95.2` / `100.2` | `164.3` / `235.9` / `239.9` | `158.9` / `203.0` / `203.2` |
+| **`--exact` (BF16)** | Plain / MTP / DFlash2 | `43.2` / `83.0` / `91.2` | `42.1` / `69.2` / `66.5` | `43.1` / `79.4` / `92.7` | `128.9` / `195.2` / `185.6` | `122.6` / `170.8` / `165.3` |
 
-<p align="center">
-  <img src="results/x-qwen4-card-1-h2h.png" alt="Jetson AGX Thor vs DGX Spark Head-to-Head Comparison" width="88%">
-</p>
+### 2. Apples-to-Apples vs. DGX Spark (`bench.py`, 600 Tokens, Thinking ON)
 
-### Apples-to-Apples vs DGX Spark TensorFold (`bench.py`: 600 tokens, thinking ON, Phase-2 Baseline + Phase-3 Prefill)
+| Workload (600 tok / 16K Cold) | DGX Spark DFlash2 *(drowzeys, `$6,950`)* | **Thor `--exact` BF16 DF2** | **Thor `--mxfp8` DF2** | **Thor `--eaq` DF2** | **Thor `--eaq` MTP** |
+|---|---:|---:|---:|---:|---:|
+| **Rust CSV parser, greedy** | `86.1–94.9` | **`102.2–104.3`** | **`112.4–114.2`** | **`114.6–116.6`** *(+23–35%)* | `107.3–111.5` |
+| **Rust CSV parser, card sampled** | `65.9–106.1` | `71.2–85.3` | **`107.0–125.5`** | **`108.6–110.8`** | `104.5–106.2` |
+| **300-word essay, greedy** | `68.3–71.7` | **`80.2–81.0`** | **`86.5–90.4`** | **`101.8–104.1`** *(+45%)* | **`102.3–102.4`** |
+| **300-word essay, card sampled** | `63.6–73.4` | **`70.7–77.3`** | **`79.6–85.7`** | **`85.5–89.1`** | **`89.5–92.5`** *(+26–41%)* |
+| **Cold prefill (`16K` `argparse`)** | `4,101–4,154` (`3.7–4.1s`) | **`7,134–7,199`** (`2.14s`) | **`8,278–8,282`** (`1.86s`) | **`8,251`** (`1.87s`, **`~2.0×`**) | — |
 
-Same base checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`), same DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`), same 4 prompts (`greedy` = `T=0`, `card` = `T=1.0, top_p=0.95, top_k=20`, seeds `1235/1236`). DGX Spark numbers are as published in [`drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark`](https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark) (`64k` ctx, cache OFF). Raw JSONs in [`results/`](results).
-
-| Workload | DGX Spark Plain *(drowzeys)* | **Thor Exact Plain (`MXFP8=0`)** | DGX Spark MTP *(drowzeys)* | **Thor Exact MTP (`MXFP8=0`)** | DGX Spark DFlash2 *(drowzeys)* | **Thor Exact DFlash2 (`MXFP8=0`)** | **Thor MXFP8 DFlash2 (`MXFP8=1`)** |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Rust CSV parser, greedy** | 33.1 | **36.2** *(Phase-4B: `43.1`)* | 72.4–72.6 | **82.4–82.6** | 86.1–94.9 | **101.1–101.4** | **111.5–111.7** |
-| **Rust CSV parser, card sampled** | 31.6–31.7 | **36.3** | 73.9–75.8 | 66.6–71.3 | 65.9–106.1 | **71.0–82.7** | **101.8–118.8** |
-| **300-word essay, greedy** | 33.1–33.2 | **36.0** | 63.7–64.2 | **69.0–69.6** | 68.3–71.7 | **77.9–78.9** | **86.8–87.9** |
-| **300-word essay, card sampled** | 30.8 | **36.3** | 55.2–56.5 | **61.8–65.5** | 63.6–73.4 | **69.9–75.4** | **78.6–83.7** |
-| **Cold prefill (`16k` tok)** | 4,345–4,364 | — | 4,175–4,178 | **7,316** *(Phase-3 BF16!)* | 4,101–4,154 | **7,316** *(Phase-3 BF16!)* | **8,453** *(Phase-3 MXFP8!)* |
-| **First token (`16k` prompt)** | 3.8 s | — | 4.0 s | **2.23 s** *(Phase-3 BF16!)* | 3.7–4.1 s | **2.23 s** *(Phase-3 BF16!)* | **1.93 s** *(Phase-3 MXFP8!)* |
-
-### Production Serving & Multi-Agent Concurrency Scaling (`C=16..64`, NVMe Disk n-gram)
-
-Measured on Thor (`262k` ctx, `--parallel 5`, `16 GiB` prompt cache ON for solo/4-way; distinct polyglot prompts with `--prompt-cache-gib 0`, `--context 32768`, `TF_FLASHNEXT_TABLE_WARM=0` NVMe disk n-gram for `C=16..64`). Raw JSONs in [`results/concurrency/`](results/concurrency) and [`results/thor-matrix-summary.json`](results/thor-matrix-summary.json):
-
-- **Solo & 4-Way Production (`enable_thinking=false` C1 / `T=0.7` P1):** `--mxfp8 --dflash2` hits **`211.0 tok/s`** solo code (`C1`) and **`313.0 tok/s`** 4-way code (`C4`), while `--exact --dflash2` hits **`154.3 tok/s`** `C1` and **`275.3 tok/s`** `C4`. Warm prompt-cache turns (`~1.5k` tok + 6 tools, `99.0%` KV hit): **`136.3 ms`** (`--mtp`) / **`147.9 ms`** (`--dflash2`).
-
-| Mode | n-gram Table | Agents (`C`) | Code Decode / Wall (`tok/s`) | Per-Agent (`tok/s`) | Prose `T=0.7` Decode / Wall (`tok/s`) | Cold Load | Status |
-|---|---|---:|---:|---:|---:|---:|:---:|
-| **`--mxfp8 + MTP` (Peak)** | **NVMe Disk (`WARM=0`)** | **16** | **412.5 / 388.3** | **27.3** | **373.9 / 354.3** | **26.3 s** | **16/16 OK** |
-| `--mxfp8 + MTP` | OS Page Cache (`WARM=1`) | 16 | 403.6 / 380.3 | 26.7 | 361.6 / 343.3 | 34.0 s | 16/16 OK |
-| **`--exact BF16 + MTP`** | **NVMe Disk (`WARM=0`)** | **16** | **376.5 / 353.8** | **24.5** | **345.7 / 327.7** | **31.1 s** | **16/16 OK** |
-| `--mxfp8 + DFlash2` | NVMe Disk (`WARM=0`) | 32 | 367.0 / 346.3 | 11.5 | 320.1 / 304.4 *(C=24)* | 29.4 s | 32/32 OK |
-| `--exact BF16 + DFlash2` | NVMe Disk (`WARM=0`) | 24 | 308.4 / 292.8 | 12.8 | 298.5 / 284.0 | 33.9 s | 24/24 OK |
-| **`--mxfp8 + Plain`** | **NVMe Disk (`WARM=0`)** | **64** | **322.5 / 308.9** | **5.0** | **324.4 / 310.9** | **22.9 s** | **64/64 OK** |
-
-- **Why NVMe disk n-gram (`TF_FLASHNEXT_TABLE_WARM=0`) is default:** The `19.1 GiB` Qwen4 PLE n-gram table is memory-mapped (`mmap`) from NVMe and never pinned in GPU/unified memory — **0% throughput penalty** (`412.5` vs `403.6 tok/s` at 16 agents), faster cold boot (`23–29 s`), and **`~84–90 GiB` unified RAM free** for co-resident robotics models (VLA, perception, TTS, Whisper) or large multi-agent KV pools.
+### 3. Cold Text Prefill, Vision/Video, & 16-Agent Swarm (`d2ad0a061`, `TABLE_WARM=0`)
+- **Cold Text Prefill (`--eaq`):** `4K 7,316` (`0.56s`) · `8K 8,257` (`0.99s`) · **`16K 8,321`** (`1.96s`; `--mxfp8` `8,453`) · **`32K 8,113`** (`4.01s`).
+- **Vision & Video (`--vision --eaq`, `8/8 PASS`):** `4K JPG 1.19s` (`20.3×`) · `8×1080p 3.60s` (`15.9×`) · `1080p JPG/PNG/WebP 0.52s` (`14.0×`) · `6s H.264 1.71s` (`10.8×`) · `10s HEVC 1.73s` *(fixed)*.
+- **16-Agent Swarm (`MTP`, `16/16 OK`, NVMe disk n-gram, `~84 GiB` RAM free):** `--eaq` **`397.4` code / `355.2` prose** (`26.2 tok/s/agent`) · `--mxfp8` **`403.7` code / `359.9` prose** (`26.7 tok/s/agent`).
 
 ---
 
-## Quick Start
+## Quick Start (One Turnkey Package)
 
 ### 1. Download Checkpoints
 ```sh
@@ -165,73 +92,32 @@ hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
 ```
 
-### 2. Build from Source (Zig 0.17.0 + CUDA 13.x `nvcc`)
+### 2. Build Complete Package (Server Binary + All 4 Native Media/Grammar Libraries)
 ```sh
-scripts/build.sh
+# Compiles TensorFold v1.3.8 + all 31 atomic patches + libtfgrammar, NVDEC libtfvideo, libturbojpeg, libwebp:
+scripts/build.sh --with-media
+
+# Optional: pack one self-contained distributable Thor tarball (bin + lib + serve.sh + SHA256SUMS):
+scripts/package_release.sh v0.4.0-thor-sm110a
 ```
-This clones upstream [TensorFold](https://github.com/ashhart/TensorFold) at `v1.3.8` (`fb00ac31e`), applies all **30 atomic patches** (`patches/0001`–`0030`), and builds `bin/tensorfold-native` targeting `sm_110` (`aarch64-linux-gnu.2.28`, `ReleaseFast`, stripped).
 
-*(Optional for `--vision` video/JPEG/WebP acceleration: place `libtfvideo.so` [FFmpeg 9.0.2 + Blackwell NVDEC], `libturbojpeg.so.0` [3.1.4.1], and `libwebpdecoder.so.3` [1.6.0] inside `./lib/`; `scripts/serve.sh` automatically prepends `./lib` to `LD_LIBRARY_PATH`, and system CUDA 13.2 `libnvjpeg.so.13` loads dynamically at runtime.)*
-
-### 3. Serve (`TF_FLASHNEXT_TABLE_WARM=0` NVMe disk n-gram by default)
+### 3. Serve (`TF_FLASHNEXT_TABLE_WARM=0` NVMe Disk n-gram Default)
 ```sh
-# Default: Opt-in MXFP8 + DFlash2 + Vision (8,453 prefill / 20.3x 4K vision / 241 C4 / 211 solo think-OFF)
-scripts/serve.sh start --dflash2 --mxfp8 --vision
+# Recommended Default: EAQ-RHT4 v2 + DFlash2 + Vision (best solo speed & 20.3x vision)
+scripts/serve.sh start --vision
 
-# 100% unmodified BF16 target weights + DFlash2 (bit-exact reference: 7,316 prefill / 154 C1 / 275 C4)
-scripts/serve.sh start --dflash2 --exact
+# Multi-Agent / Zero-Extra-Drafter Production Default (recommended for always-on Jarvis/agent servers):
+scripts/serve.sh start --mtp --eaq --vision
 
-# Experimental max-decode: Block-64 RHT-NVFP4 + MTP or DFlash2 (Plain 65.9 / MTP P1 101.9 / DF2 C4 242.4 / P4 217.3)
-scripts/serve.sh start --dflash2 --rht4 --vision
-scripts/serve.sh start --mtp --rht4
+# Pure OCP MXFP8 (zero 4-bit dense weights; 0.00% KL>1):
+scripts/serve.sh start --mtp --mxfp8 --vision
 
-# Built-in MTP head for peak 16-agent concurrency (412.5 tok/s, 136 ms warm TTFT, no DFlash2 download)
-PARALLEL=32 CONTEXT=32768 scripts/serve.sh start --mtp --mxfp8
+# Strict Reference (100% unmodified BF16 dense & HC weights):
+scripts/serve.sh start --dflash2 --exact --vision
 
-# Stop
+# Stop:
 scripts/serve.sh stop
 ```
 
-### 4. Benchmark
-```sh
-# Apples-to-apples bench.py (drowzeys prompts + optional --full)
-python3 scripts/bench.py http://127.0.0.1:8000 --full
-
-# Multi-agent concurrency sweep (16..64 simultaneous agents)
-python3 scripts/conc_sweep.py http://127.0.0.1:8000 thor_run 8,16,32 code 256
-```
-
----
-
-## What the Patches Do (`patches/0001`–`0030`)
-
-### Foundation & Phase 1–2 (`patches/0001`–`0017`)
-1. **`0001`–`0008` (`sm_110a` Blackwell-Thor foundation — upstream candidates):** Native `sm_110a` profile, bit-exact `thor_select`, exact two-stage verify `lm_head`, `tcgen05` Thor kernels (`experts`, `lane`, `gdn`, `hc`, `scores`, `attn`, `fa4_union` to `262k`), F2FP+PDL decode tiles, TMA `hc_upmix`, and `16k` vision support.
-2. **`0009`–`0011` (Dual-shape Qwen4-35B-A3B + xgrammar compat):** Serves official `qwen4_moe` checkpoints via runtime shape dispatch (both 80B and 35B in one binary), supports Qwen4 `tokenizer-compat/` assets (`tokenizer`, `chat_template`, xgrammar), and `reasoning_effort=off`.
-3. **`0012` (Opt-in OCP MXFP8 `gs=32`):** Load-time BF16→MXFP8 conversion for dense (`TF_THOR_DENSE_MXFP8`) and hyper-connection (`TF_THOR_HC_MXFP8`) projections, cleanly disableable via `=0`.
-4. **`0013`–`0016` (Phase-2 35B Thor dominance):** `thor_gdn` cut-split, `thor_lane` HC down, vectorized `dense_mix`, 35B `V_Y16`, `16,384` solo prefill chunk, 20-SM decode `qmmf` occupancy (`HC down unclustered sk=8`, `BN=32`), bit-exact affine-6/8 Stage-1 `Head2` (`TF_THOR_HEAD2_TOPK_BITS`), and target-lossless NVFP4 MTP experts + MXFP8 MTP mixer (`TF_THOR_MTP_NVFP4`, `TF_THOR_MTP_MXFP8`).
-5. **`0017` (Dual-shape DFlash2 drafter bridge):** Ports [drowzeys](https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark)'s Apache-2.0 Flash Next DFlash2 host, `fn_tap_rows` tap ring (`TF_FLASHNEXT_TAP`), causal block-8 attention (`TF_Q35_DFLASH_BLOCK`), and generic `DraftOf` adapter onto our dual-shape `sm_110a` stack with full prompt-cache (`--prompt-cache-gib 16`) and `--vision` compatibility.
-
-### Phase 3: Text Prefill (`+82%`) & Vision/Video (`10.8×–20.3×`) (`patches/0018`–`0025`)
-6. **`0018` (`thor(sm_110a)` 35B `tcgen05` `ThorHc` + vectorized HC writebacks + MTP `thor_lane`):** Fused `tcgen05` prompt HC readouts (BF16 + MXFP8) and 128-bit vectorized bit-exact HC writebacks (`+10.2%` prefill).
-7. **`0019` (`thor(sm_110a)` native `cuBLASLt` `MXFP8×MXFP8` `VEC32_UE8M0`):** Zero-spill repack + dynamic activation quantization for wide (`N >= 4096`) MXFP8 prompt projections (`TF_THOR_LANE_MXFP8_GEMM=0` kill switch; `--exact` untouched).
-8. **`0020` (`thor(sm_110a)` native `tcgen05` 16-row union-paged QSA prefill attention):** Zero-dep `tf_thor_union_d8` + `tf_thor_attn_tc_d8` (`G=8, HD=256`, `3.10×` faster attention, exact BF16 KV preserved, full `262K` context, `TF_THOR_ATTN_TC=0` kill switch).
-9. **`0021` (`thor(moe)` chunked expert-persistent `W4A16_EXP` & native `tcgen05` `W4A4` prefill):** Persistent `W4A16_EXP` for `--exact` (`+55.6%` cumulative) and native `sm_110a` `tcgen05` `W4A4` NVFP4×NVFP4 routed experts for `--mxfp8`.
-10. **`0022` (`thor(prefill)` vectorized `hc_upmix_d8` `bf16x2`, attn prep/gate, warp `route_topk`/`logits`):** Eliminates remaining memory-bound prefill glue to reach **`8,453 tok/s`** at `16K` and **`8,193 tok/s`** (`3.97 s`) at `32K`.
-11. **`0023` (`thor(vision)` `sm_110a` `tcgen05` `BT=128` ViT attention + persistent `cuBLASLt` + batched grids):** **`55.5×` faster ViT attention** (`HD=72/64`), persistent BF16/MXFP8 `cuBLASLt` plan cache, multi-image/video grid batching up to `16,384` patches, and `>8`-pair video fix.
-12. **`0024` (`thor(media)` NVDEC+MT12 `libtfvideo`, SIMD/MT bicubic resample & patchify, zero-copy RGB):** Cached CUDA `hwdevice_ctx` Blackwell NVDEC (`*_cuvid`) + 12-thread ARM NEON decode, bit-exact Zig SIMD bicubic resample, and 8-thread parallel image preparation.
-13. **`0025` (`thor(sm_110a)` hardware `nvJPEG`, bit-exact GPU resize/patchify, fused ViT epilogues):** Dynamic CUDA 13.2 `NVJPEG_BACKEND_HARDWARE`, **`0 / 14,155,776`** bit-exact GPU bicubic resize+patchify (active in both `--exact` and `--mxfp8`), fused `EPILOGUE_GELU_BIAS`, and fused `tf_qv_res_ln_mx8`.
-
-### Phase 4: Experimental RHT-NVFP4 & Pure-Zig Bit-Exact Decode Multipliers (`patches/0026`–`0030`)
-14. **`0026` (`thor(sm_110a)` Block-64 RHT-NVFP4 decode & prefill kernels + CUDA dispatch):** Exact BF16 pre-scale GEMV (`E2M1×E4M3 <= 6` sig bits fits bit-exact in BF16 → `233.4 GB/s` = `92.1%` peak), L2 warp-shuffle B=64 RHT (`tf_rht4_xform_x`), zero-cluster Thor split-K schedule, and fast in-register inverse-RHT prefill repack (`43/43` kernels `LOCAL:0, STACK:0`).
-15. **`0027` (`flashnext(thor)` opt-in load-time Block-64 RHT-NVFP4 dense & HC quantization):** Opt-in `TF_THOR_DENSE_RHT4=1` (`linear_attn` + `shared_expert`) and `TF_THOR_HC_RHT4=1` (decoder HC; 10L `self_attn` stays MXFP8, default `=0` keeps `--exact`/`--mxfp8` 100% untouched), saving `-691.2 MB/step`.
-16. **`0028` (`flashnext(thor)` Plain `Head2`+graph fast round & decode graph/sync gap elimination):** Pure-Zig `cuda_plain_round.zig` (`TF_THOR_PLAIN_FAST`, cutting Plain `lm_head_sample` `5.35 → 1.98 ms/step`, `GPU busy 105.7%`), `WindowGraph` parity retention (`TF_FLASHNEXT_WINDOW_GRAPH_PARITY`), removal of redundant `Engine.windows()` sync, and default Thor DFlash2 graphs & batch absorb.
-17. **`0029` (`flashnext(thor)` FR-Spec DFlash2 shortlist, causal trim, `wide_verify`, & fused drafter projections):** Draft-only `98,304`-token rate-widened shortlist (`TF_THOR_DFLASH_VOCAB_SHORTLIST`, lifting multi-stream narrow-head hit rate `46.7% → 100.0%` with 100% full-vocab target verification), causal `active_block=4` trim, unclustered `wide_verify`, and fused `gate+up` / `k+v` drafter projections.
-18. **`0030` (`flashnext(thor)` `Head2`+graph piecewise DFlash2 cost calibration & `shared_cap=3`):** Calibrates real warmed `Head2`+graphed forward costs across `1..32` rows (`TF_THOR_DFLASH_COST_CAL`) and generalizes `shared_cap=3` (`TF_THOR_DFLASH_SHARED_CAP`) for shared multi-stream causal rounds (while lone 1-stream keeps full `depth=7`), eliminating the 4-stream DFlash2 regression (`P4 +20.5%`, `C4 +11.1%`).
-
----
-
-## License & Attribution
-
-- Repository scripts, patches, and benchmark artifacts are licensed under **Apache-2.0** (see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
-- Built on [TensorFold](https://github.com/ashhart/TensorFold) by Ash Hart (`@ashxhart`), [RadixArk](https://huggingface.co/RadixArk) (`Qwen4-35B-A3B-NVFP4` + `Dflash2`), [drowzeys](https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark) (`@u1tra_instinct`), and [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+## License & Credits
+Apache-2.0. Built on [TensorFold](https://github.com/ashhart/TensorFold) (`@ashhart`), [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), [`drowzeys`](https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark), Qwen Team, and calibrated against [Mia's AI Lab](https://mia-ai.net/eaq) EAQ / KLD methodology.

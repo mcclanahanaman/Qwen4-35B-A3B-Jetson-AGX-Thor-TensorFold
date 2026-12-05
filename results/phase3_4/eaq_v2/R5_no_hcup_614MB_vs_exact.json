@@ -1,0 +1,57 @@
+{
+  "label": "R5_no_hcup_614MB_vs_ex",
+  "positions": 2546,
+  "files": 16,
+  "ref_nll": 0.417503,
+  "cand_nll": 0.420691,
+  "delta_nll": 0.003189,
+  "delta_ppl_pct": 0.3194,
+  "ci95_token": [
+    -0.009193,
+    0.01557
+  ],
+  "ci95_cluster": [
+    -0.005554,
+    0.012637
+  ],
+  "ci_straddles_zero": true,
+  "top1_agree": 0.936764,
+  "top1_ci95": [
+    0.91121,
+    0.95717
+  ],
+  "mean_kl": 0.037547,
+  "mean_kl_ci95": [
+    0.026678,
+    0.052966
+  ],
+  "median_kl": 0.000613,
+  "p90_kl": 0.114697,
+  "p95_kl": 0.185286,
+  "p99_kl": 0.470294,
+  "max_kl": 1.85757,
+  "kl_gt_1_pct": 0.0393,
+  "kl_gt_1_cnt": 1,
+  "kl_gt_01_pct": 11.312,
+  "max_reply_logit_diff": 5.625,
+  "strata": {
+    "long_38k": {
+      "n": 1722,
+      "mean_kl": 0.03083,
+      "top1": 0.94367,
+      "dnll": -0.002694
+    },
+    "medium": {
+      "n": 768,
+      "mean_kl": 0.050623,
+      "top1": 0.92188,
+      "dnll": 0.015237
+    },
+    "short": {
+      "n": 56,
+      "mean_kl": 0.064777,
+      "top1": 0.92857,
+      "dnll": 0.018835
+    }
+  }
+}

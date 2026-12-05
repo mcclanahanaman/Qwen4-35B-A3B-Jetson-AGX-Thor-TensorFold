@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# Start or stop the dual-shape Jetson AGX Thor Qwen4-35B-A3B server.
+# Start or stop the dual-shape Jetson AGX Thor Qwen4-35B-A3B server (One Suggested Package).
 #
 # Usage:
-#   scripts/serve.sh start [--dflash2 | --mtp | --plain] [--exact | --mxfp8 | --rht4] [--vision] [extra tensorfold-native serve flags]
+#   scripts/serve.sh start [--dflash2 | --mtp | --plain] [--eaq | --mxfp8 | --exact] [--vision] [extra flags]
 #   scripts/serve.sh stop
+#
+# Recommended default (turnkey single package):
+#   scripts/serve.sh start --vision            -> --dflash2 --eaq --vision  (best solo speed + Mia-calibrated EAQ fidelity)
+#   scripts/serve.sh start --mtp --eaq --vision -> built-in MTP drafter (no extra drafter model, best multi-agent & prose)
 #
 # Draft modes:
 #   --dflash2  Use RadixArk/Qwen4-35B-A3B-Dflash2 drafter (default; FR-Spec 98K shortlist + shared_cap=3)
-#   --mtp      Use the checkpoint's built-in MTP head (NVFP4/MXFP8 accelerated)
+#   --mtp      Use the checkpoint's built-in MTP head (target-lossless RHT4/NVFP4 accelerated; zero extra drafter RAM)
 #   --plain    Disable speculative decoding (--no-drafts; Head2 + CUDA graph fast round on Thor)
 #
-# Target weight precision tiers (all 95% G-B dNLL CIs straddle zero):
-#   --exact    100% unmodified BF16 dense + HC target weights (TF_THOR_DENSE_MXFP8=0 TF_THOR_HC_MXFP8=0, RHT4=0)
-#   --mxfp8    Opt-in load-time OCP MXFP8 gs=32 dense + HC + W4A4 prefill (default; G-B dNLL +0.00637 vs BF16, CI [-0.0024, +0.0151])
-#   --rht4     Experimental opt-in Block-64 RHT-NVFP4 on linear_attn + shared_expert + decoder HC (10L self_attn stays MXFP8;
-#              -691.2 MB/step; G-B dNLL +0.00433 vs MXFP8, CI [-0.0101, +0.0187]; +0.01008 vs BF16, CI [-0.0041, +0.0242])
+# Target weight precision tiers (all 95% G-B dNLL CIs straddle zero; calibrated against Mia AI Lab KLD/Top-1 bars):
+#   --eaq      DEFAULT (alias: --rht4): EAQ-calibrated Block-64 RHT-NVFP4 v2 (MSE-10+up) on linear_attn.in_proj + hc_down
+#              + target-lossless MTP; keeps self_attn, hc_up, lin_out, shared_expert in OCP MXFP8.
+#              G-B vs BF16: dNLL +0.0047 (+0.48% PPL), KL>1 0.04% (1/2,546), meanKL 0.0284 (decode 0.0247), Top-1 94.74%;
+#              76-task Coding/Math/Agent/NIAH: 100% tied with --mxfp8; 8/8 Vision/Video PASS.
+#   --mxfp8    Pure OCP MXFP8 (gs=32) on all dense + HC + W4A4 prefill (meanKL 0.0195, KL>1 0.00%, Top-1 95.56%, dNLL +0.0064).
+#   --exact    100% unmodified BF16 dense + HC target weights (dNLL -0.00056, Top-1 98.15%, W4A16_EXP prefill).
 #
-# Optional native media libraries for --vision (place in ./lib/ to auto-load via LD_LIBRARY_PATH):
+# Bundled native runtime libraries in ./lib/ (built via scripts/build.sh --with-media or shipped in release tarball):
+#   lib/libtfgrammar.so       xgrammar structured outputs & strict tool-calling
 #   lib/libtfvideo.so         FFmpeg 9.0.2 + Blackwell NVDEC (*_cuvid) + 12-thread ARM NEON video decode
 #   lib/libturbojpeg.so.0     libjpeg-turbo 3.1.4.1 (ARM NEON; pinned CPU JPEG decode for --exact)
 #   lib/libwebpdecoder.so.3   libwebp 1.6.0 (WebP image decode)
-#   (System CUDA 13.2 libnvjpeg.so.13 is loaded dynamically at runtime for hardware nvJPEG in --mxfp8/--rht4.)
+#   (System CUDA 13.2 libnvjpeg.so.13 loads dynamically at runtime for hardware nvJPEG in --eaq/--mxfp8.)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -46,11 +53,11 @@ if [ "${1:-}" = stop ]; then
   exit 0
 fi
 
-[ "${1:-}" = start ] || { sed -n '2,24p' "$0"; exit 1; }
+[ "${1:-}" = start ] || { sed -n '2,30p' "$0"; exit 1; }
 shift
 
 DRAFT_MODE=dflash2
-PRECISION_MODE=mxfp8
+PRECISION_MODE=eaq
 VISION=0
 EXTRA=()
 while [ $# -gt 0 ]; do
@@ -60,13 +67,13 @@ while [ $# -gt 0 ]; do
     --plain)   DRAFT_MODE=plain; shift ;;
     --exact)   PRECISION_MODE=exact; shift ;;
     --mxfp8)   PRECISION_MODE=mxfp8; shift ;;
-    --rht4)    PRECISION_MODE=rht4; shift ;;
+    --eaq|--rht4) PRECISION_MODE=eaq; shift ;;
     --vision)  VISION=1; shift ;;
     *)         EXTRA+=("$1"); shift ;;
   esac
 done
 
-[ -x "$BIN" ] || { echo "no $BIN: build with scripts/build.sh first"; exit 1; }
+[ -x "$BIN" ] || { echo "no $BIN: build with scripts/build.sh --with-media or unpack release tarball"; exit 1; }
 [ -f "$MODELS/Qwen4-35B-A3B-NVFP4/config.json" ] || { echo "missing $MODELS/Qwen4-35B-A3B-NVFP4"; exit 1; }
 if [ "$DRAFT_MODE" = dflash2 ] && [ ! -f "$MODELS/Qwen4-35B-A3B-Dflash2/config.json" ]; then
   echo "missing $MODELS/Qwen4-35B-A3B-Dflash2 (download RadixArk/Qwen4-35B-A3B-Dflash2 or pass --mtp)"
@@ -92,17 +99,19 @@ case "$PRECISION_MODE" in
     export TF_THOR_DENSE_RHT4=0
     export TF_THOR_HC_RHT4=0
     ;;
-  rht4)
-    export TF_THOR_DENSE_MXFP8=1
-    export TF_THOR_HC_MXFP8=1
-    export TF_THOR_DENSE_RHT4=1
-    export TF_THOR_HC_RHT4=1
-    ;;
-  *)
+  mxfp8)
     export TF_THOR_DENSE_MXFP8=1
     export TF_THOR_HC_MXFP8=1
     export TF_THOR_DENSE_RHT4=0
     export TF_THOR_HC_RHT4=0
+    ;;
+  *)
+    # EAQ-calibrated RHT-NVFP4 v2 (default): lin_in + hc_down + lossless MTP in RHT4;
+    # self_attn, hc_up, lin_out, shared_expert stay in OCP MXFP8.
+    export TF_THOR_DENSE_MXFP8=1
+    export TF_THOR_HC_MXFP8=1
+    export TF_THOR_DENSE_RHT4=1
+    export TF_THOR_HC_RHT4=1
     ;;
 esac
 if [ -d "$HERE/lib" ]; then

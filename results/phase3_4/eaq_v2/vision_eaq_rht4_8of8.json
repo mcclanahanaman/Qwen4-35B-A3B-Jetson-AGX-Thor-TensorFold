@@ -1,0 +1,90 @@
+{
+  "img_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 611.42,
+    "ttft_reps_ms": [
+      701.54,
+      521.3
+    ],
+    "total_ms": 687.7,
+    "text": "THOR-7429, 5"
+  },
+  "img_4k_jpg": {
+    "ok": true,
+    "prompt_tokens": 4127,
+    "ttft_median_ms": 1193.84,
+    "ttft_reps_ms": [
+      1211.68,
+      1175.99
+    ],
+    "total_ms": 1634.05,
+    "text": "The text in the box is \"**4K-BLACKWELL-90**\". There are **4** blue squares."
+  },
+  "img_1080p_png": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 525.12,
+    "ttft_reps_ms": [
+      524.22,
+      526.03
+    ],
+    "total_ms": 896.34,
+    "text": "The text in the box is PNG-ALPHA-314 and there are 3 green triangles."
+  },
+  "img_1080p_webp": {
+    "ok": true,
+    "prompt_tokens": 2087,
+    "ttft_median_ms": 516.51,
+    "ttft_reps_ms": [
+      516.79,
+      516.23
+    ],
+    "total_ms": 700.49,
+    "text": "WEBP-ZIG-512; 6"
+  },
+  "batch_4x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 8212,
+    "ttft_median_ms": 1874.03,
+    "ttft_reps_ms": [
+      1878.62,
+      1869.45
+    ],
+    "total_ms": 2592.93,
+    "text": "Here are the BATCH-IMG labels from each image:\n\n1. BATCH-IMG-1\n2. BATCH-IMG-2\n3. BATCH-IMG-3\n4. BATCH-IMG-4"
+  },
+  "batch_8x_1080p_jpg": {
+    "ok": true,
+    "prompt_tokens": 16380,
+    "ttft_median_ms": 3599.71,
+    "ttft_reps_ms": [
+      3605.23,
+      3594.18
+    ],
+    "total_ms": 4505.67,
+    "text": "BATCH-IMG-1\nBATCH-IMG-2\nBATCH-IMG-3\nBATCH-IMG-4\nBATCH-IMG-5\nBATCH-IMG-6\nBATCH-IMG-7\nBATCH-IMG-8"
+  },
+  "vid_1080p_6s_h264": {
+    "ok": true,
+    "prompt_tokens": 8032,
+    "ttft_median_ms": 1709.39,
+    "ttft_reps_ms": [
+      1726.65,
+      1692.13
+    ],
+    "total_ms": 1977.33,
+    "text": "Scene 1: Red\nScene 2: Green\nScene 3: Blue"
+  },
+  "vid_1080p_10s_hevc": {
+    "ok": true,
+    "prompt_tokens": 8106,
+    "ttft_median_ms": 1732.4,
+    "ttft_reps_ms": [
+      1732.78,
+      1732.03
+    ],
+    "total_ms": 2216.78,
+    "text": "Scene 1: Red\nScene 2: Green\nScene 3: Blue\nScene 4: Yellow\nScene 5: Purple"
+  }
+}

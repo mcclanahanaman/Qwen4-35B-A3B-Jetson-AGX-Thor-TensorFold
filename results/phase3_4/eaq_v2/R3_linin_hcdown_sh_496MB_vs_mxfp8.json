@@ -1,0 +1,57 @@
+{
+  "label": "R3_linin_hcdown_sh_496MB_vs_mx",
+  "positions": 2546,
+  "files": 16,
+  "ref_nll": 0.423251,
+  "cand_nll": 0.422134,
+  "delta_nll": -0.001117,
+  "delta_ppl_pct": -0.1116,
+  "ci95_token": [
+    -0.01217,
+    0.009936
+  ],
+  "ci95_cluster": [
+    -0.012956,
+    0.015757
+  ],
+  "ci_straddles_zero": true,
+  "top1_agree": 0.950903,
+  "top1_ci95": [
+    0.93062,
+    0.96656
+  ],
+  "mean_kl": 0.029136,
+  "mean_kl_ci95": [
+    0.021561,
+    0.039026
+  ],
+  "median_kl": 0.0004936,
+  "p90_kl": 0.079339,
+  "p95_kl": 0.135311,
+  "p99_kl": 0.35211,
+  "max_kl": 1.75893,
+  "kl_gt_1_pct": 0.1178,
+  "kl_gt_1_cnt": 3,
+  "kl_gt_01_pct": 7.581,
+  "max_reply_logit_diff": 8.625,
+  "strata": {
+    "long_38k": {
+      "n": 1722,
+      "mean_kl": 0.025597,
+      "top1": 0.95993,
+      "dnll": -0.005944
+    },
+    "medium": {
+      "n": 768,
+      "mean_kl": 0.036014,
+      "top1": 0.93099,
+      "dnll": -0.003546
+    },
+    "short": {
+      "n": 56,
+      "mean_kl": 0.04365,
+      "top1": 0.94643,
+      "dnll": 0.180639
+    }
+  }
+}

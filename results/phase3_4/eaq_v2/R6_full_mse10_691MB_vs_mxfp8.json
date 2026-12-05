@@ -1,0 +1,57 @@
+{
+  "label": "R6_full_mse10_691MB_vs_mx",
+  "positions": 2546,
+  "files": 16,
+  "ref_nll": 0.423251,
+  "cand_nll": 0.432755,
+  "delta_nll": 0.009505,
+  "delta_ppl_pct": 0.955,
+  "ci95_token": [
+    -0.004216,
+    0.023225
+  ],
+  "ci95_cluster": [
+    -0.004116,
+    0.035386
+  ],
+  "ci_straddles_zero": true,
+  "top1_agree": 0.928908,
+  "top1_ci95": [
+    0.9,
+    0.95093
+  ],
+  "mean_kl": 0.047065,
+  "mean_kl_ci95": [
+    0.031853,
+    0.068543
+  ],
+  "median_kl": 0.0009446,
+  "p90_kl": 0.138672,
+  "p95_kl": 0.218733,
+  "p99_kl": 0.571518,
+  "max_kl": 1.69275,
+  "kl_gt_1_pct": 0.1571,
+  "kl_gt_1_cnt": 4,
+  "kl_gt_01_pct": 14.258,
+  "max_reply_logit_diff": 9,
+  "strata": {
+    "long_38k": {
+      "n": 1722,
+      "mean_kl": 0.035907,
+      "top1": 0.94135,
+      "dnll": -0.003709
+    },
+    "medium": {
+      "n": 768,
+      "mean_kl": 0.063501,
+      "top1": 0.90755,
+      "dnll": 0.017192
+    },
+    "short": {
+      "n": 56,
+      "mean_kl": 0.164744,
+      "top1": 0.83929,
+      "dnll": 0.310395
+    }
+  }
+}

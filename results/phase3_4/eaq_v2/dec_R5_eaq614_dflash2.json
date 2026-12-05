@@ -1,0 +1,148 @@
+{
+  "label": "R5_eaq614_dflash2",
+  "model": "qwen4-35b-a3b",
+  "C1": {
+    "median_decode_tps": 132.33,
+    "median_total_tps": 126.45,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 69,
+        "completion_tokens": 256,
+        "ttft_ms": 97.89,
+        "gen_ms": 1950.71,
+        "wall_ms": 2048.6,
+        "decode_tps": 130.72,
+        "total_tps": 124.96,
+        "preview": "The user wants a complete, production-quality Python implementation of a thread-"
+      },
+      {
+        "prompt_tokens": 69,
+        "completion_tokens": 256,
+        "ttft_ms": 97.21,
+        "gen_ms": 1903.72,
+        "wall_ms": 2000.93,
+        "decode_tps": 133.95,
+        "total_tps": 127.94,
+        "preview": "The user wants a complete, production-quality Python implementation of a thread-"
+      }
+    ]
+  },
+  "C1_hi": {
+    "median_decode_tps": 140.46,
+    "median_total_tps": 133.96,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 74,
+        "completion_tokens": 256,
+        "ttft_ms": 98.1,
+        "gen_ms": 1821.5,
+        "wall_ms": 1919.61,
+        "decode_tps": 139.99,
+        "total_tps": 133.36,
+        "preview": "The user wants a clean Python file using dataclasses for an order management sys"
+      },
+      {
+        "prompt_tokens": 74,
+        "completion_tokens": 256,
+        "ttft_ms": 93.2,
+        "gen_ms": 1809.36,
+        "wall_ms": 1902.56,
+        "decode_tps": 140.93,
+        "total_tps": 134.56,
+        "preview": "The user wants a clean Python file using dataclasses for an order management sys"
+      }
+    ]
+  },
+  "P1": {
+    "median_decode_tps": 93.85,
+    "median_total_tps": 91.47,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 62,
+        "completion_tokens": 256,
+        "ttft_ms": 79.57,
+        "gen_ms": 2559.57,
+        "wall_ms": 2639.14,
+        "decode_tps": 99.63,
+        "total_tps": 97.0,
+        "preview": "The user asks for a technical explanation of hybrid linear-attention + sparse fu"
+      },
+      {
+        "prompt_tokens": 62,
+        "completion_tokens": 256,
+        "ttft_ms": 83.83,
+        "gen_ms": 2895.24,
+        "wall_ms": 2979.07,
+        "decode_tps": 88.08,
+        "total_tps": 85.93,
+        "preview": "The user asks a technical question about hybrid linear-attention + sparse full-a"
+      }
+    ]
+  },
+  "Rust256": {
+    "median_decode_tps": 117.75,
+    "median_total_tps": 114.08,
+    "tokens": 256,
+    "runs": [
+      {
+        "prompt_tokens": 54,
+        "completion_tokens": 256,
+        "ttft_ms": 77.0,
+        "gen_ms": 2170.24,
+        "wall_ms": 2247.24,
+        "decode_tps": 117.5,
+        "total_tps": 113.92,
+        "preview": "The user wants a concise Rust implementation of a lock-free SPSC ring buffer wit"
+      },
+      {
+        "prompt_tokens": 54,
+        "completion_tokens": 256,
+        "ttft_ms": 80.08,
+        "gen_ms": 2160.89,
+        "wall_ms": 2240.97,
+        "decode_tps": 118.01,
+        "total_tps": 114.24,
+        "preview": "The user wants a concise Rust implementation of a lock-free SPSC ring buffer wit"
+      }
+    ]
+  },
+  "C4": {
+    "median_agg_decode_tps": 244.28,
+    "median_agg_total_tps": 227.75,
+    "runs": [
+      {
+        "wall_ms": 4542.46,
+        "total_tokens": 1024,
+        "agg_total_tps": 225.43,
+        "agg_decode_tps": 241.47
+      },
+      {
+        "wall_ms": 4450.71,
+        "total_tokens": 1024,
+        "agg_total_tps": 230.08,
+        "agg_decode_tps": 247.1
+      }
+    ]
+  },
+  "P4": {
+    "median_agg_decode_tps": 192.92,
+    "median_agg_total_tps": 183.22,
+    "runs": [
+      {
+        "wall_ms": 5760.63,
+        "total_tokens": 1024,
+        "agg_total_tps": 177.76,
+        "agg_decode_tps": 186.84
+      },
+      {
+        "wall_ms": 5426.76,
+        "total_tokens": 1024,
+        "agg_total_tps": 188.69,
+        "agg_decode_tps": 198.99
+      }
+    ]
+  }
+}

@@ -1,0 +1,94 @@
+{
+  "label": "eaq_df2",
+  "model": "qwen4-35b-a3b",
+  "greedy": {
+    "g0_math": {
+      "sha": "2cdb3defde6cdcd2",
+      "len": 152,
+      "ctok": 96,
+      "ptok": 51,
+      "s": 0.57,
+      "text": "## Step-by-Step Solution\n\n### Step 1: Calculate 347 \u00d7 89\n\nBreak 89 into 80 + 9:\n\n- 347 \u00d7 80 = 27,760\n- 347 \u00d7 9 = 3,123\n\n**347 \u00d7 89 = 27,760 + 3,123 = 30"
+    },
+    "g1_code": {
+      "sha": "2927138559dfefd2",
+      "len": 587,
+      "ctok": 160,
+      "ptok": 44,
+      "s": 1.058,
+      "text": "```python\ndef merge_intervals(intervals):\n    \"\"\"Merge overlapping intervals.\n\n    Args:\n        intervals: List of [start, end] pairs.\n\n    Returns:\n        List of merged [start, end] pairs.\n    \"\"\""
+    },
+    "g2_rust": {
+      "sha": "c3be58ac3d2a7e32",
+      "len": 729,
+      "ctok": 200,
+      "ptok": 57,
+      "s": 1.438,
+      "text": "# Top K Frequent Elements in Rust\n\n## Approach\n\n1. **Count frequencies** using a `HashMap<i32, usize>`\n2. **Collect into a `BinaryHeap`** (max-heap by frequency) using a custom wrapper\n3. **Pop the to"
+    },
+    "g3_logic": {
+      "sha": "2e5b8d9a8665ad45",
+      "len": 466,
+      "ctok": 128,
+      "ptok": 60,
+      "s": 0.946,
+      "text": "# Solving the Box Puzzle\n\n## The Key Constraint\nEvery label is **wrong**. This means:\n- The box labeled \"Apples\" does **not** contain only apples.\n- The box labeled \"Oranges\" does **not** contain only"
+    },
+    "g4_sql": {
+      "sha": "e22085438d4b1081",
+      "len": 497,
+      "ctok": 128,
+      "ptok": 42,
+      "s": 0.884,
+      "text": "# Top 3 Employees by Salary Per Department Using `DENSE_RANK()`\n\n## Query\n\n```sql\nSELECT\n    department,\n    employee_name,\n    salary,\n    salary_rank\nFROM (\n    SELECT\n        department,\n        em"
+    },
+    "g5_json": {
+      "sha": "dcc0985cbf9f0dff",
+      "len": 337,
+      "ctok": 128,
+      "ptok": 41,
+      "s": 1.149,
+      "text": "- **Ganymede** \u2013 5,268 km\n- **Callisto** \u2013 4,821 km\n- **Io** \u2013 3,643 km\n- **Europa** \u2013 3,122 km\n- **Ganymede** is the largest moon in the entire solar system, even bigger than Mercury.\n\nThese four are"
+    },
+    "g6_long1k": {
+      "sha": "d074dc53ce8dc4e2",
+      "len": 165,
+      "ctok": 48,
+      "ptok": 1296,
+      "s": 0.598,
+      "text": "Here is the summary of the Greek letters from your text, listed in reverse order:\n\n**Mu, Lambda, Kappa, Iota, Theta, Eta, Zeta, Epsilon, Delta, Gamma, Beta, Alpha.**"
+    }
+  },
+  "sampled": {
+    "s0_story": {
+      "sha": "40a7f209f6ae03e8",
+      "len": 423,
+      "ctok": 96,
+      "s": 1.349,
+      "text": "The pulse arrived at 0347 UTC, threading through the L2 array like a needle through silk\u2014precise, periodic, unmistakably artificial. Dr. Yuki Tanaka was three sips into cold coffee when the spectrogra"
+    },
+    "s1_code": {
+      "sha": "20871246bff84307",
+      "len": 410,
+      "ctok": 96,
+      "s": 0.766,
+      "text": "# Bash Script: Directory Backup with Rotation\n\n```bash\n#!/bin/bash\n\n# --- Configuration ---\nSOURCE_DIR=\"/path/to/source\"          # Directory to back up\nBACKUP_DIR=\"/path/to/backups\"         # Where a"
+    },
+    "s2_explain": {
+      "sha": "5ce24bfcb9883477",
+      "len": 439,
+      "ctok": 96,
+      "s": 1.278,
+      "text": "# Why GPU Tensor Cores Prefer 16-Byte Aligned Shared Memory Tiles\n\n## The Core Reason: Matching the Hardware's Natural Access Granularity\n\nTensor cores (NVIDIA Volta+) operate on matrix fragments that"
+    },
+    "s3_long512": {
+      "sha": "d25c22ed6165c5a1",
+      "len": 287,
+      "ctok": 78,
+      "s": 1.071,
+      "text": "Here are three variations of the sentence:\n\n1. **A swift auburn fox leaps across the sleepy hound beside the stream's edge.**\n\n2. **An agile tawny fox vaults over a resting dog along the waterside sho"
+    }
+  },
+  "xgrammar": {},
+  "decode": {}
+}

@@ -1,0 +1,57 @@
+{
+  "label": "R0_mxfp8_w4a4_0MB_vs_ex",
+  "positions": 2546,
+  "files": 16,
+  "ref_nll": 0.417503,
+  "cand_nll": 0.423876,
+  "delta_nll": 0.006374,
+  "delta_ppl_pct": 0.6394,
+  "ci95_token": [
+    -0.002361,
+    0.015108
+  ],
+  "ci95_cluster": [
+    -0.004943,
+    0.017552
+  ],
+  "ci_straddles_zero": true,
+  "top1_agree": 0.955617,
+  "top1_ci95": [
+    0.93976,
+    0.96906
+  ],
+  "mean_kl": 0.019513,
+  "mean_kl_ci95": [
+    0.013284,
+    0.02783
+  ],
+  "median_kl": 0.0003668,
+  "p90_kl": 0.053509,
+  "p95_kl": 0.090719,
+  "p99_kl": 0.273512,
+  "max_kl": 0.63212,
+  "kl_gt_1_pct": 0.0,
+  "kl_gt_1_cnt": 0,
+  "kl_gt_01_pct": 4.556,
+  "max_reply_logit_diff": 5.25,
+  "strata": {
+    "long_38k": {
+      "n": 1722,
+      "mean_kl": 0.016129,
+      "top1": 0.96167,
+      "dnll": 0.006035
+    },
+    "medium": {
+      "n": 768,
+      "mean_kl": 0.025948,
+      "top1": 0.94401,
+      "dnll": 0.014713
+    },
+    "short": {
+      "n": 56,
+      "mean_kl": 0.035315,
+      "top1": 0.92857,
+      "dnll": -0.097586
+    }
+  }
+}

@@ -1,0 +1,519 @@
+{
+  "label": "mxfp8",
+  "coding": {
+    "passed": 24,
+    "total": 25,
+    "rate": 0.96,
+    "details": [
+      {
+        "name": "two_sum",
+        "ok": true,
+        "err": "",
+        "tokens": 60
+      },
+      {
+        "name": "merge_intervals",
+        "ok": false,
+        "err": "Traceback (most recent call last):\n  File \"<string>\", line 14, in <module>\nAssertionError",
+        "tokens": 103
+      },
+      {
+        "name": "valid_parens",
+        "ok": true,
+        "err": "",
+        "tokens": 87
+      },
+      {
+        "name": "lru_cache",
+        "ok": true,
+        "err": "",
+        "tokens": 152
+      },
+      {
+        "name": "edit_distance",
+        "ok": true,
+        "err": "",
+        "tokens": 146
+      },
+      {
+        "name": "csv_parse",
+        "ok": true,
+        "err": "",
+        "tokens": 206
+      },
+      {
+        "name": "lis_len",
+        "ok": true,
+        "err": "",
+        "tokens": 77
+      },
+      {
+        "name": "coin_change",
+        "ok": true,
+        "err": "",
+        "tokens": 126
+      },
+      {
+        "name": "rle_codec",
+        "ok": true,
+        "err": "",
+        "tokens": 199
+      },
+      {
+        "name": "topo_sort",
+        "ok": true,
+        "err": "",
+        "tokens": 160
+      },
+      {
+        "name": "dijkstra",
+        "ok": true,
+        "err": "",
+        "tokens": 175
+      },
+      {
+        "name": "trie",
+        "ok": true,
+        "err": "",
+        "tokens": 227
+      },
+      {
+        "name": "kth_largest",
+        "ok": true,
+        "err": "",
+        "tokens": 32
+      },
+      {
+        "name": "max_subarray",
+        "ok": true,
+        "err": "",
+        "tokens": 70
+      },
+      {
+        "name": "spiral_matrix",
+        "ok": true,
+        "err": "",
+        "tokens": 210
+      },
+      {
+        "name": "word_break",
+        "ok": true,
+        "err": "",
+        "tokens": 126
+      },
+      {
+        "name": "median_two_sorted",
+        "ok": true,
+        "err": "",
+        "tokens": 96
+      },
+      {
+        "name": "eval_rpn",
+        "ok": true,
+        "err": "",
+        "tokens": 125
+      },
+      {
+        "name": "num_islands",
+        "ok": true,
+        "err": "",
+        "tokens": 228
+      },
+      {
+        "name": "roman_int",
+        "ok": true,
+        "err": "",
+        "tokens": 138
+      },
+      {
+        "name": "flatten_nested",
+        "ok": true,
+        "err": "",
+        "tokens": 51
+      },
+      {
+        "name": "group_anagrams",
+        "ok": true,
+        "err": "",
+        "tokens": 56
+      },
+      {
+        "name": "min_window",
+        "ok": true,
+        "err": "",
+        "tokens": 197
+      },
+      {
+        "name": "prime_factors",
+        "ok": true,
+        "err": "",
+        "tokens": 76
+      },
+      {
+        "name": "sliding_max",
+        "ok": true,
+        "err": "",
+        "tokens": 130
+      }
+    ]
+  },
+  "math": {
+    "passed": 23,
+    "total": 25,
+    "rate": 0.92,
+    "details": [
+      {
+        "id": "m01",
+        "ok": true,
+        "gold": "8.75",
+        "got": "8.75"
+      },
+      {
+        "id": "m02",
+        "ok": true,
+        "gold": "70",
+        "got": "70"
+      },
+      {
+        "id": "m03",
+        "ok": true,
+        "gold": "401",
+        "got": "401"
+      },
+      {
+        "id": "m04",
+        "ok": true,
+        "gold": "24",
+        "got": "24"
+      },
+      {
+        "id": "m05",
+        "ok": false,
+        "gold": "5",
+        "got": "5hours"
+      },
+      {
+        "id": "m06",
+        "ok": true,
+        "gold": "1",
+        "got": "1"
+      },
+      {
+        "id": "m07",
+        "ok": true,
+        "gold": "20",
+        "got": "20"
+      },
+      {
+        "id": "m08",
+        "ok": true,
+        "gold": "60",
+        "got": "60"
+      },
+      {
+        "id": "m09",
+        "ok": true,
+        "gold": "47",
+        "got": "47"
+      },
+      {
+        "id": "m10",
+        "ok": true,
+        "gold": "84",
+        "got": "84"
+      },
+      {
+        "id": "m11",
+        "ok": true,
+        "gold": "195",
+        "got": "195"
+      },
+      {
+        "id": "m12",
+        "ok": true,
+        "gold": "1/9",
+        "got": "1/9"
+      },
+      {
+        "id": "m13",
+        "ok": true,
+        "gold": "6",
+        "got": "6"
+      },
+      {
+        "id": "m14",
+        "ok": true,
+        "gold": "41",
+        "got": "41"
+      },
+      {
+        "id": "m15",
+        "ok": true,
+        "gold": "14580",
+        "got": "14580"
+      },
+      {
+        "id": "m16",
+        "ok": true,
+        "gold": "12",
+        "got": "12"
+      },
+      {
+        "id": "m17",
+        "ok": false,
+        "gold": "8",
+        "got": "x=8"
+      },
+      {
+        "id": "m18",
+        "ok": true,
+        "gold": "255",
+        "got": "255"
+      },
+      {
+        "id": "m19",
+        "ok": true,
+        "gold": "9",
+        "got": "9"
+      },
+      {
+        "id": "m20",
+        "ok": true,
+        "gold": "49pi",
+        "got": "49pi"
+      },
+      {
+        "id": "m21",
+        "ok": true,
+        "gold": "47",
+        "got": "47"
+      },
+      {
+        "id": "m22",
+        "ok": true,
+        "gold": "23",
+        "got": "23"
+      },
+      {
+        "id": "m23",
+        "ok": true,
+        "gold": "73",
+        "got": "73"
+      },
+      {
+        "id": "m24",
+        "ok": true,
+        "gold": "20",
+        "got": "20"
+      },
+      {
+        "id": "m25",
+        "ok": true,
+        "gold": "24000",
+        "got": "24000"
+      }
+    ]
+  },
+  "agent": {
+    "passed": 19,
+    "total": 20,
+    "rate": 0.95,
+    "details": [
+      {
+        "id": "notool_1",
+        "cat": "no_tool",
+        "ok": true,
+        "n_tc": 0,
+        "finish": "stop"
+      },
+      {
+        "id": "notool_2",
+        "cat": "no_tool",
+        "ok": false,
+        "n_tc": 1,
+        "finish": "tool_calls"
+      },
+      {
+        "id": "notool_3",
+        "cat": "no_tool",
+        "ok": true,
+        "n_tc": 0,
+        "finish": "stop"
+      },
+      {
+        "id": "notool_4",
+        "cat": "no_tool",
+        "ok": true,
+        "n_tc": 0,
+        "finish": "stop"
+      },
+      {
+        "id": "notool_5",
+        "cat": "no_tool",
+        "ok": true,
+        "n_tc": 0,
+        "finish": "stop"
+      },
+      {
+        "id": "notool_6",
+        "cat": "no_tool",
+        "ok": true,
+        "n_tc": 0,
+        "finish": "stop"
+      },
+      {
+        "id": "tool_1",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "read_file",
+        "got": "read_file"
+      },
+      {
+        "id": "tool_2",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "run_shell",
+        "got": "run_shell"
+      },
+      {
+        "id": "tool_3",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "search_calendar",
+        "got": "search_calendar"
+      },
+      {
+        "id": "tool_4",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "send_message",
+        "got": "send_message"
+      },
+      {
+        "id": "tool_5",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "query_sensor",
+        "got": "query_sensor"
+      },
+      {
+        "id": "tool_6",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "read_file",
+        "got": "read_file"
+      },
+      {
+        "id": "tool_7",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "run_shell",
+        "got": "run_shell"
+      },
+      {
+        "id": "tool_8",
+        "cat": "right_tool",
+        "ok": true,
+        "exp": "send_message",
+        "got": "send_message"
+      },
+      {
+        "id": "stop_1",
+        "cat": "schema_stop",
+        "ok": true,
+        "finish": "stop"
+      },
+      {
+        "id": "stop_2",
+        "cat": "schema_stop",
+        "ok": true,
+        "finish": "stop"
+      },
+      {
+        "id": "stop_3",
+        "cat": "schema_stop",
+        "ok": true,
+        "finish": "stop"
+      },
+      {
+        "id": "stop_4",
+        "cat": "schema_stop",
+        "ok": true,
+        "finish": "stop"
+      },
+      {
+        "id": "stop_5",
+        "cat": "schema_stop",
+        "ok": true,
+        "finish": "stop"
+      },
+      {
+        "id": "stop_6",
+        "cat": "schema_stop",
+        "ok": true,
+        "finish": "stop"
+      }
+    ]
+  },
+  "niah": {
+    "passed": 6,
+    "total": 6,
+    "rate": 1.0,
+    "details": [
+      {
+        "target_tok": 32000,
+        "actual_prompt_tok": 32649,
+        "depth": 0.1,
+        "passkey": "ORBIT-7491-DELTA",
+        "ok": true,
+        "got": "ORBIT-7491-DELTA",
+        "wall_s": 4.26
+      },
+      {
+        "target_tok": 32000,
+        "actual_prompt_tok": 32651,
+        "depth": 0.5,
+        "passkey": "VORTEX-3820-KAPPA",
+        "ok": true,
+        "got": "VORTEX-3820-KAPPA",
+        "wall_s": 4.282
+      },
+      {
+        "target_tok": 32000,
+        "actual_prompt_tok": 32651,
+        "depth": 0.9,
+        "passkey": "QUASAR-9154-SIGMA",
+        "ok": true,
+        "got": "QUASAR-9154-SIGMA",
+        "wall_s": 4.282
+      },
+      {
+        "target_tok": 64000,
+        "actual_prompt_tok": 65266,
+        "depth": 0.5,
+        "passkey": "NEBULA-6042-OMEGA",
+        "ok": true,
+        "got": "NEBULA-6042-OMEGA",
+        "wall_s": 8.792
+      },
+      {
+        "target_tok": 64000,
+        "actual_prompt_tok": 65268,
+        "depth": 0.9,
+        "passkey": "PULSAR-2718-THETA",
+        "ok": true,
+        "got": "PULSAR-2718-THETA",
+        "wall_s": 8.796
+      },
+      {
+        "target_tok": 116000,
+        "actual_prompt_tok": 118231,
+        "depth": 0.5,
+        "passkey": "ZENITH-8305-GAMMA",
+        "ok": true,
+        "got": "ZENITH-8305-GAMMA",
+        "wall_s": 17.075
+      }
+    ]
+  }
+}

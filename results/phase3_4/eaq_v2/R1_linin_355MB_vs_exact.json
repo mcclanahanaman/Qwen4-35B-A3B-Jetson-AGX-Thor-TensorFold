@@ -1,0 +1,57 @@
+{
+  "label": "R1_linin_355MB_vs_ex",
+  "positions": 2546,
+  "files": 16,
+  "ref_nll": 0.417503,
+  "cand_nll": 0.421417,
+  "delta_nll": 0.003915,
+  "delta_ppl_pct": 0.3922,
+  "ci95_token": [
+    -0.005543,
+    0.013373
+  ],
+  "ci95_cluster": [
+    -0.008431,
+    0.017672
+  ],
+  "ci_straddles_zero": true,
+  "top1_agree": 0.948154,
+  "top1_ci95": [
+    0.9283,
+    0.96568
+  ],
+  "mean_kl": 0.027202,
+  "mean_kl_ci95": [
+    0.018251,
+    0.038487
+  ],
+  "median_kl": 0.0004942,
+  "p90_kl": 0.080743,
+  "p95_kl": 0.138672,
+  "p99_kl": 0.314902,
+  "max_kl": 1.03757,
+  "kl_gt_1_pct": 0.0393,
+  "kl_gt_1_cnt": 1,
+  "kl_gt_01_pct": 8.052,
+  "max_reply_logit_diff": 8.5,
+  "strata": {
+    "long_38k": {
+      "n": 1722,
+      "mean_kl": 0.023227,
+      "top1": 0.95354,
+      "dnll": 0.000526
+    },
+    "medium": {
+      "n": 768,
+      "mean_kl": 0.035293,
+      "top1": 0.9349,
+      "dnll": 0.009498
+    },
+    "short": {
+      "n": 56,
+      "mean_kl": 0.038471,
+      "top1": 0.96429,
+      "dnll": 0.031549
+    }
+  }
+}
