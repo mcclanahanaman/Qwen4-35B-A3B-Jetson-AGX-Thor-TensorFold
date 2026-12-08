@@ -24,6 +24,10 @@ Turnkey, dual-shape native Zig + CUDA (`sm_110a`) inference package for serving 
 
 ## Head-to-Head vs. Mia AI Lab DGX Spark FP8 Recipe (`v1.1`)
 
+<p align="center">
+  <img src="results/x-qwen4-card-1-h2h.png" alt="Jetson AGX Thor Forge v0.6 vs. Mia AI Lab DGX Spark FP8 v1.1 — Throughput Scaling, Mia Quality Suite Parity, and 2,546-Position Exact BF16 ΔNLL CI Plot" width="100%">
+</p>
+
 Evaluated against [Mia's AI Lab `Qwen4-35B-A3B` FP8 DGX Spark Recipe (`v1.1`, 2026-12-06)](https://github.com/MiaAI-Lab) (`$6,950` 48-SM `sm_121` DGX Spark, `Qwen/Qwen4-35B-A3B-FP8`, `512K` FP8 KV, `PARALLEL=16` max) using Mia's exact open-source quality scripts (`scripts/quality_check.py`, `scripts/hard_quality_eval.py`), long-context needle recall up to `140,371` tokens, TensorFold's 228-item `tools/quality_suite.py`, and 2,546-position exact BF16 teacher-forced scoring (`flashnext-score-35b`):
 
 ### 1. Output Quality & Logit Fidelity
