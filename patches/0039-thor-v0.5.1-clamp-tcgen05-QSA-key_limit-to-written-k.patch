@@ -1,0 +1,117 @@
+From c3205ada3d352381eb2a1420bd5127612e9ff009 Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan.mcclanahan7@gmail.com>
+Date: Sun, 6 Dec 2026 04:06:54 -0500
+Subject: [PATCH 39/40] thor(v0.5.1): clamp tcgen05 QSA key_limit to written
+ keys & guard fn_head2_seed bad-seed sentinel
+
+Root-causes and fixes the CUDA_ERROR_ILLEGAL_ADDRESS (700) crash during concurrent prompt-cache prefix-resume bursts on paged NVFP4 KV pools:
+
+1. Primary root cause (cuda_thor_attn.zig + thor_attn_tc_d8.cuh):
+   ThorAttn.runKv4 and ThorAttn.run passed seq.cap instead of @min(keys, cap) to tf_thor_attn_tc_d8[_kv4[_paged]]. Whenever a prompt chunk with n > 512 rows ended at keys % 4 != 0 on a recycled paged pool lane (which may hold stale bytes from released run pages including E4M3 NaN scale bytes 0x7F/0xFF), the trailing 1-3 unwritten keys in the last 4-key block passed kid < cap, unpacked to NaN in S_V, and produced 0.0 * NaN = NaN in tcgen05 PV MMA even though bm masked their scores to -inf. Clamping the kernel key bound to keyLimit(keys, cap) = @min(keys, cap) and deriving paged safe = ok ? kid : 0 ensures unwritten tail slots are always zeroed by cp16z.
+
+2. Secondary crash amplifier (flashnext_head2.cuh):
+   When fn_row_topk / fn_row_topk_merge emits the row_bad sentinel oc[0] = -1 on any nonfinite Stage-1 logit, fn_head2_seed dereferenced lm_head at col = -1 (w - 32 bytes), killing the entire CUDA context with CUDA_ERROR_ILLEGAL_ADDRESS (700). Guarding with warp-uniform __any_sync(0xffffffffu, col < 0) sets mine = -inf so fn_head2_pick flags the row for exact fn_head2_full fallback instead of faulting.
+
+Verified on AGX Thor (sm_110a): cuobjdump STACK:0 LOCAL:0 across all 19 kernels, 5/5 consecutive stress cycles (655 streams, 0 CUDA errors), 10/10 SHA parity vs 3a0f3e911, C1===C32 parity, COLD===RAM===SSD bit-exact parity, 1080p vision PASS, xgrammar JSON PASS.
+---
+ zig/kernels/cuda/flashnext_head2.cuh          | 21 ++++++++++++-------
+ zig/kernels/cuda/thor_attn_tc_d8.cuh          |  6 +++---
+ zig/src/families/flashnext/cuda_thor_attn.zig | 15 +++++++++++--
+ 3 files changed, 29 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_head2.cuh b/zig/kernels/cuda/flashnext_head2.cuh
+index a54499244..cfef6ecd1 100644
+--- a/zig/kernels/cuda/flashnext_head2.cuh
++++ b/zig/kernels/cuda/flashnext_head2.cuh
+@@ -79,14 +79,19 @@ extern "C" __global__ void __launch_bounds__(256) fn_head2_seed(const __nv_bfloa
+     if (warp * 8 < k) {
+         const int g = lane >> 2, t = lane & 3;
+         const int col = seeds[r * k + min(warp * 8 + g, k - 1)];
+-        float v0, v1;
+-        exact8(reinterpret_cast<const uint32_t*>(xr), reinterpret_cast<const uint2*>(w), K, col, lane, v0, v1);
+-        if (lane < 4) {
+-            const float e0 = __bfloat162float(__float2bfloat16_rn(v0 * scale));
+-            const float e1 = __bfloat162float(__float2bfloat16_rn(v1 * scale));
+-            const bool ok0 = warp * 8 + 2 * t < k, ok1 = warp * 8 + 2 * t + 1 < k;
+-            if (ok0) mine = isfinite(e0) ? fminf(mine, e0) : -CUDART_INF_F;
+-            if (ok1) mine = isfinite(e1) ? fminf(mine, e1) : -CUDART_INF_F;
++        const bool bad_seed = __any_sync(0xffffffffu, col < 0);
++        if (bad_seed) {
++            mine = -CUDART_INF_F;
++        } else {
++            float v0, v1;
++            exact8(reinterpret_cast<const uint32_t*>(xr), reinterpret_cast<const uint2*>(w), K, col, lane, v0, v1);
++            if (lane < 4) {
++                const float e0 = __bfloat162float(__float2bfloat16_rn(v0 * scale));
++                const float e1 = __bfloat162float(__float2bfloat16_rn(v1 * scale));
++                const bool ok0 = warp * 8 + 2 * t < k, ok1 = warp * 8 + 2 * t + 1 < k;
++                if (ok0) mine = isfinite(e0) ? fminf(mine, e0) : -CUDART_INF_F;
++                if (ok1) mine = isfinite(e1) ? fminf(mine, e1) : -CUDART_INF_F;
++            }
+         }
+     }
+     for (int o = 16; o; o >>= 1) mine = fminf(mine, __shfl_xor_sync(0xffffffffu, mine, o));
+diff --git a/zig/kernels/cuda/thor_attn_tc_d8.cuh b/zig/kernels/cuda/thor_attn_tc_d8.cuh
+index bd643afb6..d8915bb96 100644
+--- a/zig/kernels/cuda/thor_attn_tc_d8.cuh
++++ b/zig/kernels/cuda/thor_attn_tc_d8.cuh
+@@ -509,9 +509,9 @@ __device__ __forceinline__ void fwd_impl(const __nv_bfloat16* __restrict__ Q, co
+           const bool ok = (tile_idx * BT + n < seqk) && (kid < cap);
+           size_t off;
+           if constexpr (PAGED) {
+-            const int safe0 = (key0 < cap) ? key0 : 0;
+-            off = static_cast<size_t>(__ldg(pg.pt + safe0 / pg.ptok)) * pg_stride +
+-                  static_cast<size_t>(safe0 % pg.ptok + j) * kstride + hk_off;
++            const int safe = ok ? kid : 0;
++            off = static_cast<size_t>(__ldg(pg.pt + safe / pg.ptok)) * pg_stride +
++                  static_cast<size_t>(safe % pg.ptok) * kstride + hk_off;
+           } else {
+             off = static_cast<size_t>(ok ? kid : 0) * kstride + hk_off;
+           }
+diff --git a/zig/src/families/flashnext/cuda_thor_attn.zig b/zig/src/families/flashnext/cuda_thor_attn.zig
+index 39c201e39..425dbf3d5 100644
+--- a/zig/src/families/flashnext/cuda_thor_attn.zig
++++ b/zig/src/families/flashnext/cuda_thor_attn.zig
+@@ -63,6 +63,11 @@ const TcLayout = struct {
+     }
+ };
+ 
++/// Upper bound on valid (written) key indices for a tcgen05 QSA prompt launch: never read unwritten tail slots past `keys`.
++pub fn keyLimit(keys: usize, cap: usize) usize {
++    return @min(keys, cap);
++}
++
+ /// On unless TF_THOR_ATTN=0 (the kill switch: fn_attn_fused).
+ pub fn wanted(v: ?[]const u8) bool {
+     return if (v) |s| !std.mem.eql(u8, s, "0") else true;
+@@ -143,7 +148,7 @@ pub const ThorAttn = struct {
+         fa.add(@as(c_int, @intCast(wt.q_heads)));
+         fa.add(@as(c_int, @intCast(kv)));
+         fa.add(@as(f32, 0.0625));
+-        fa.add(@as(c_int, @intCast(cap)));
++        fa.add(@as(c_int, @intCast(keyLimit(keys, cap))));
+         if (pg.pt != 0) fa.add(pg);
+         try cuda.launch.launch(fwd_fn.?, .{ .grid = .{ .x = @intCast(g), .y = @intCast(kv), .z = 1 }, .block = .{ .x = tc_fwd_threads }, .shared = tc_fwd_kv4_smem }, stream, &fa);
+         return true;
+@@ -171,7 +176,7 @@ pub const ThorAttn = struct {
+             fa.add(@as(c_int, @intCast(wt.q_heads)));
+             fa.add(@as(c_int, @intCast(kv)));
+             fa.add(@as(f32, 0.0625));
+-            fa.add(@as(c_int, @intCast(cap)));
++            fa.add(@as(c_int, @intCast(keyLimit(keys, cap))));
+             try cuda.launch.launch(t.tc_fwd.?, .{ .grid = .{ .x = @intCast(g), .y = @intCast(kv), .z = 1 }, .block = .{ .x = tc_fwd_threads }, .shared = tc_fwd_smem }, stream, &fa);
+             return;
+         }
+@@ -196,3 +201,9 @@ test "the shared bytes fit three CTAs on an sm_110 multiprocessor (228 KiB, 1 Ki
+     try std.testing.expectEqual(@as(u32, 73984), smem);
+     try std.testing.expect(3 * (smem + 512 + 1024) <= 228 * 1024);
+ }
++
++test "tcgen05 QSA keyLimit clamps to written prompt keys instead of sequence cap" {
++    try std.testing.expectEqual(@as(usize, 833), keyLimit(833, 897));
++    try std.testing.expectEqual(@as(usize, 1547), keyLimit(1547, 1627));
++    try std.testing.expectEqual(@as(usize, 1600), keyLimit(1640, 1600));
++}
+-- 
+2.53.0.windows.3
+

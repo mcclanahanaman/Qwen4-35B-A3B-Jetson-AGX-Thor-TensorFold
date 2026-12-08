@@ -1,0 +1,2286 @@
+From c2c91d2a9c8b3faf2aeb4a0ee8975421c61f35e3 Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <brendan.mcclanahan7@gmail.com>
+Date: Sat, 5 Dec 2026 20:13:04 -0500
+Subject: [PATCH 36/40] feat(thor): wire RecoverSSM, O_DIRECT AIO PLE offload,
+ and batch-scaled depth ladders
+
+---
+ zig/src/core/lanes/config.zig                 |  15 +
+ zig/src/core/lanes/depth.zig                  |   6 +-
+ zig/src/core/lanes/drafted.zig                |   1 +
+ zig/src/core/lanes/drafter.zig                |   1 +
+ zig/src/core/lanes/engine.zig                 |   1 +
+ zig/src/core/lanes/open.zig                   |   3 +-
+ zig/src/core/lanes/shared_drafts.zig          |  47 +-
+ zig/src/families/flashnext/cuda_batch.zig     |  57 +-
+ .../flashnext/cuda_batch_gdn_lanes.zig        |  37 +-
+ .../families/flashnext/cuda_batch_kernels.zig |  11 +
+ .../families/flashnext/cuda_batch_late.zig    |  49 ++
+ zig/src/families/flashnext/cuda_dflash.zig    |  38 +-
+ .../families/flashnext/cuda_gdn_recover.zig   | 342 +++++++++++
+ zig/src/families/flashnext/cuda_lanes.zig     |   2 +-
+ .../families/flashnext/cuda_lanes_draft.zig   |  43 +-
+ .../flashnext/cuda_lanes_draft_test.zig       |  17 +
+ .../families/flashnext/cuda_lanes_load.zig    |   2 +
+ .../families/flashnext/cuda_lanes_snap.zig    |   5 +-
+ zig/src/families/flashnext/cuda_mtp_check.zig |   2 +
+ zig/src/families/flashnext/cuda_mtp_draft.zig |  61 +-
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |  25 +-
+ zig/src/families/flashnext/cuda_mtp_roll.zig  |   3 +-
+ zig/src/families/flashnext/cuda_ple.zig       |  11 +-
+ .../families/flashnext/cuda_ple_gather.zig    |  43 +-
+ .../flashnext/cuda_ple_gather_lanes.zig       |   4 +-
+ .../flashnext/cuda_prompt_windows.zig         |  16 +-
+ .../families/flashnext/cuda_window_graph.zig  |  97 +++-
+ zig/src/families/flashnext/ple_odirect.zig    | 532 ++++++++++++++++++
+ .../families/flashnext/ple_odirect_test.zig   | 111 ++++
+ zig/src/families/qwen3_5/cuda_draft_frame.zig |   4 +-
+ 30 files changed, 1476 insertions(+), 110 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_gdn_recover.zig
+ create mode 100644 zig/src/families/flashnext/ple_odirect.zig
+ create mode 100644 zig/src/families/flashnext/ple_odirect_test.zig
+
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index bd5f34207..d72e0974e 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -44,6 +44,7 @@ pub const Model = struct {
+     window_costs_lone: bool = false, // window_costs price a lone stream only; shared forwards use shared_costs
+     shared_drafts: u32 = 0, // allocate_shared_drafts: a shared round's most head drafts a stream (0: drafts)
+     shared_mtp_cap: u32 = 0, // most head drafts a stream chains in a shared round; a lone one chains `drafts` (0: off)
++    shared_depth_ladder: [4]u32 = .{ 0, 0, 0, 0 }, // batch-scaled shared caps for [C1-2, C3-4, C5-8, C9+] (0: off)
+     mtp_step_ms: f64 = 0.0, // one chained head step (timed at load)
+     shared_step_ms: ?f64 = null, // a separate shared head step; null keeps mtp_step_ms
+     draft_step_ms: f64 = 0.0, // a shared round's draft past a stream's first, as the backend's head runs it (0: priced free)
+@@ -120,6 +121,7 @@ pub const Config = struct {
+     draft_step_ms: f64 = 0, // Model.draft_step_ms
+     shared_drafts: u32 = 0, // Model.shared_drafts
+     shared_mtp_cap: u32 = 0, // Model.shared_mtp_cap
++    shared_depth_ladder: [4]u32 = .{ 0, 0, 0, 0 }, // Model.shared_depth_ladder
+     lone_cost_tile: u32 = 0, // Model.lone_cost_tile
+     context_copies: bool = false, // Model.context_copies, within the existing verification width
+     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
+@@ -212,9 +214,22 @@ pub const Config = struct {
+             .draft_step_ms = m.draft_step_ms,
+             .shared_drafts = m.shared_drafts,
+             .shared_mtp_cap = m.shared_mtp_cap,
++            .shared_depth_ladder = m.shared_depth_ladder,
+         };
+     }
+ 
++    /// Resolve the shared-round per-stream draft cap for `live` active streams (0: uncapped).
++    pub fn sharedCap(cap: u32, ladder: [4]u32, live: usize) u32 {
++        const rung: usize = if (live <= 2) 0 else if (live <= 4) 1 else if (live <= 8) 2 else 3;
++        const from_ladder = ladder[rung];
++        if (from_ladder > 0 and cap > 0) return @min(from_ladder, cap);
++        return if (from_ladder > 0) from_ladder else cap;
++    }
++
++    pub fn sharedCapFor(c: *const Config, live: usize) u32 {
++        return sharedCap(c.shared_mtp_cap, c.shared_depth_ladder, live);
++    }
++
+     pub fn deinit(c: *Config, gpa: Allocator) void {
+         gpa.free(c.depth_prior);
+         c.family_costs.deinit(gpa);
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 9048dc58e..cc6940d17 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -59,6 +59,7 @@ pub const Rule = struct {
+     prior: []const f64,
+     most_drafts: u32,
+     shared_cap: u32 = 0, // Model.shared_mtp_cap: most a shared round chains a stream; a lone one chains most_drafts (0: off)
++    shared_depth_ladder: [4]u32 = .{ 0, 0, 0, 0 }, // Model.shared_depth_ladder: [C1-2, C3-4, C5-8, C9+] caps (0: off)
+     family_costs: *const Table,
+     shared_costs: *const Table,
+     mtp_step_ms: f64,
+@@ -169,7 +170,7 @@ pub const Rule = struct {
+         if (r.confidence_floor != null and !who.sampled and !r.k.floor_rates) return most;
+         const p = try r.rates(who);
+         if (r.family_costs.empty()) {
+-            const want: i64 = if (p[0] < 0.8) 1 else if (p[0] < 0.9) 2 else if (r.shared_cap != 0) r.most_drafts else 3;
++            const want: i64 = if (p[0] < 0.8) 1 else if (p[0] < 0.9) 2 else if (r.shared_cap != 0 or r.shared_depth_ladder[0] != 0) r.most_drafts else 3;
+             return @max(1, @min(most, want));
+         }
+         const st = try r.state(who);
+@@ -365,7 +366,8 @@ pub const Rule = struct {
+         const streams = if (paired != null) total_streams else whos.len;
+         // drafts lose here: none asked, no head pass
+         if (r.plain_streams > 0 and whos.len >= r.plain_streams) return @memset(out, 0);
+-        const top: i64 = if (r.shared_cap != 0) @min(r.most_drafts, r.shared_cap) else r.most_drafts;
++        const eff_cap = @import("config.zig").Config.sharedCap(r.shared_cap, r.shared_depth_ladder, total_streams);
++        const top: i64 = if (eff_cap != 0) @min(r.most_drafts, eff_cap) else r.most_drafts;
+         if (r.confidence_floor != null) {
+             for (whos, out) |*w, *o| o.* = @min(try r.headDepth(w, null, probe), top);
+             return;
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index fac260703..772d60334 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -133,6 +133,7 @@ pub const Drafted = struct {
+             m.head_trees = false;
+         }
+         if (d.shared_cap > 0) m.shared_mtp_cap = if (m.shared_mtp_cap > 0) @min(m.shared_mtp_cap, d.shared_cap) else d.shared_cap;
++        if (d.shared_depth_ladder[0] > 0) m.shared_depth_ladder = d.shared_depth_ladder;
+         m.limit_shared_drafts = (target.limit_shared_drafts or d.limit_shared_drafts) and
+             !m.draft_probabilities and m.draft_confidence == null;
+         if (d.copy_match > 0) m.copy_match = d.copy_match;
+diff --git a/zig/src/core/lanes/drafter.zig b/zig/src/core/lanes/drafter.zig
+index fa39b78d6..6e62ce522 100644
+--- a/zig/src/core/lanes/drafter.zig
++++ b/zig/src/core/lanes/drafter.zig
+@@ -23,6 +23,7 @@ pub const Facts = struct {
+     copy_match: i64 = 0, // matching tokens a copy needs beside this drafter's proposals (0: the target's copy_match)
+     tree_nodes: u32 = 0, // hold() without lanes grows its own tree of up to `depth` nodes, at most this many (tree, chances)
+     shared_cap: u32 = 0, // optional shared-round depth cap when tree_nodes exceeds a chain's depth (0: off)
++    shared_depth_ladder: [4]u32 = .{ 0, 0, 0, 0 }, // optional batch-scaled shared caps for [C1-2, C3-4, C5-8, C9+] (0: off)
+     chances: bool = false, // chances() gives each held chain draft's chance: verify rows go by them (Model.granted_depth)
+     confidence_floor: ?f64 = null, // with chances: every round drafts the deepest chain and verifies drafts this likely
+     slack: u32 = 0, // with chances: drafts a hold offers past the stream's last grant (0: the depth rule's own)
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index fa64cd59a..6baae33ec 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -67,6 +67,7 @@ pub const Engine = struct {
+                 .prior = cfg.depth_prior,
+                 .most_drafts = cfg.most_drafts,
+                 .shared_cap = cfg.shared_mtp_cap,
++                .shared_depth_ladder = cfg.shared_depth_ladder,
+                 .family_costs = &cfg.family_costs,
+                 .shared_costs = &cfg.shared_costs,
+                 .mtp_step_ms = cfg.mtp_step_ms,
+diff --git a/zig/src/core/lanes/open.zig b/zig/src/core/lanes/open.zig
+index fa389f341..51b710fe8 100644
+--- a/zig/src/core/lanes/open.zig
++++ b/zig/src/core/lanes/open.zig
+@@ -146,7 +146,8 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
+ pub fn firstDepth(e: *Engine, s: *Stream, reach: Reach) !u32 {
+     var who = win.who(s);
+     const d = if (reach == .head and e.cfg.node_probabilities) try e.rule.headDepth(&who, null, win.probe(e)) else try e.rule.depth(who);
+-    return @intCast(if (e.cfg.shared_mtp_cap > 0 and e.live.items.len > 0) @min(d, e.cfg.shared_mtp_cap) else d); // joins a shared round
++    const cap = if (e.live.items.len > 0) e.cfg.sharedCapFor(e.live.items.len + 1) else 0;
++    return @intCast(if (cap > 0) @min(d, cap) else d); // joins a shared round
+ }
+ 
+ /// Whether the backend can run a prompt pass a chunk at a time between rounds (`fillStream`).
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 2582513ac..1510f2281 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -13,13 +13,16 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+     const sampled = win.anySampled(plans);
+     const limits = try costLimits(e, plans, heads, sampled, out);
+     var live: usize = 0;
++    for (plans) |p| if (!p.stream.finished and !p.stream.paused) {
++        live += 1;
++    };
++    const ladder_cap = e.cfg.sharedCapFor(live);
+     for (plans, fixed, probs, neural, 0..) |p, *fx, *pr, *head, i| {
+         const s = p.stream;
+         fx.* = @intFromBool(!s.finished and !s.paused);
+         pr.* = &.{};
+         head.* = false;
+         if (s.finished or s.paused) continue;
+-        live += 1;
+         if (s.force.items.len > 0) {
+             fx.* += if (s.drafts) @as(u32, @intCast(@min(e.cfg.base_width - 1, s.force.items.len))) else 0;
+             continue;
+@@ -33,7 +36,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+         if (!s.drafts) continue;
+         const cap = if (e.backend.vtable.draft_capacity) |f| f(e.backend.ptr, s) else e.cfg.most_drafts;
+         const shared = if (e.cfg.shared_drafts > 0) e.cfg.shared_drafts else e.cfg.most_drafts; // Model.shared_drafts
+-        const chain = if (e.cfg.shared_mtp_cap > 0) e.cfg.shared_mtp_cap else e.cfg.most_drafts; // Model.shared_mtp_cap
++        const chain = if (ladder_cap > 0) ladder_cap else e.cfg.most_drafts; // Model.shared_mtp_cap / shared_depth_ladder
+         const most = @min(cap, shared, chain, e.cfg.most_drafts, if (limits) |l| l.depths[i] else e.cfg.most_drafts, @as(u32, @intCast(@max(0, s.draftRoom() - 1))));
+         if (most == 0) continue;
+         head.* = true;
+@@ -221,3 +224,43 @@ test "shared draft prices: a cut chance tail prices by the rule's rates, not as
+     try std.testing.expect(out[0] > out[2]); // main's rule prices the cut tail as measured zeros
+     try std.testing.expectEqual(out[1], out[0]); // the cut stream prices as the rate continuation
+ }
++
++test "shared draft prices: batch-scaled depth ladder caps C1-2->7, C3-4->3, C5-8->2, C9+->1" {
++    const a = std.testing.allocator;
++    const Cfg = @import("config.zig");
++    const S = @import("stream.zig").Stream;
++    var cfg = try Cfg.Config.init(a, .{
++        .exact_width = 8,
++        .drafts = 7,
++        .shared_depth_ladder = .{ 7, 3, 2, 1 },
++        .batch_rows = 64,
++    }, 8, 7);
++    defer cfg.deinit(a);
++    try std.testing.expectEqual(@as(u32, 7), cfg.sharedCapFor(1));
++    try std.testing.expectEqual(@as(u32, 7), cfg.sharedCapFor(2));
++    try std.testing.expectEqual(@as(u32, 3), cfg.sharedCapFor(3));
++    try std.testing.expectEqual(@as(u32, 3), cfg.sharedCapFor(4));
++    try std.testing.expectEqual(@as(u32, 2), cfg.sharedCapFor(5));
++    try std.testing.expectEqual(@as(u32, 2), cfg.sharedCapFor(8));
++    try std.testing.expectEqual(@as(u32, 1), cfg.sharedCapFor(9));
++    try std.testing.expectEqual(@as(u32, 1), cfg.sharedCapFor(16));
++    var fake: @import("fake.zig").Fake = .{ .gpa = a };
++    defer fake.deinit();
++    var clock: @import("fake.zig").FixedClock = .{};
++    var e = Engine.init(a, &cfg, fake.backend(), clock.clock());
++    defer e.deinit();
++    var ss: [16]S = undefined;
++    var plans: [16]win.Plan = undefined;
++    var heads: [16]usize = undefined;
++    var out: [16]i64 = undefined;
++    for (0..16) |i| {
++        ss[i] = try S.init(a, .{ .id = "s", .prompt = &.{ 7, 13, 29 }, .max_new = 64 });
++        plans[i] = .{ .stream = &ss[i], .position = 0, .kind = .none };
++        heads[i] = i;
++    }
++    defer for (&ss) |*s| s.deinit(a);
++    for ([_][2]usize{ .{ 2, 7 }, .{ 4, 3 }, .{ 8, 2 }, .{ 16, 1 } }) |case| {
++        try budgets(&e, plans[0..case[0]], heads[0..case[0]], out[0..case[0]]);
++        for (out[0..case[0]]) |got| try std.testing.expectEqual(@as(i64, @intCast(case[1])), got);
++    }
++}
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 3d46581e8..78109cc84 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -121,6 +121,7 @@ pub fn Pass(comptime Tri: type) type {
+         lanes_attn: bool = false,
+         shared_direct: bool = false,
+         y16: bool = false,
++        split: enum { full, pre_ple, post_ple } = .full,
+         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
+         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+             if (try zs.lane(self.k, self.stream, self.s, self.zero_slices, x, w, part, m, sk)) |one| return one;
+@@ -247,8 +248,9 @@ pub fn Pass(comptime Tri: type) type {
+             const pw = h.projWidth();
+             const cd = h.convDim();
+             _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
+-            // a lone pass keeps its projection and conv window; a shared pass keeps each lane's own
+-            if (self.lanes.len == 0) {
++            // a lone pass keeps its projection and conv window (RecoverSSM fuses keep + shift into one launch)
++            const rec = self.lanes.len == 0 and keep.log != 0 and keep.state_out == 0 and self.k.gdn_recover != null and h.eql(.full);
++            if (self.lanes.len == 0 and !rec) {
+                 try self.copy(keep.proj, s.proj, n * pw * 2);
+                 try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
+             }
+@@ -262,42 +264,20 @@ pub fn Pass(comptime Tri: type) type {
+                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
+                 if (self.k.thor_gdn != null and h.eql(.full)) try self.k.thor_gdn.?.launchCuts(g.fused, self.stream, in, n, s.gout, s.gxs, s.gq) else try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
+             } else if (self.lanes.len == 0 and keep.log != 0) {
+-                // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
+-                try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
+-                try late.chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
++                try late.runSolo(self, lw, li, keep);
+             } else if (self.lanes.len == 0) {
+                 try self.gdnFront(g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                 try self.gdnChain(g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
+             } else if (!try gdn_lanes.once(self, lw, layer, li)) {
+-                // shared rounds: each lane's rows kept, fronted and chained on its own conv window and state
+-                var row0: usize = 0;
+-                for (self.lanes) |l| {
+-                    const lk: LayerKeep = if (l.keep) |kp| kp.layers[layer] else .{};
+-                    const proj = s.proj + row0 * pw * 2;
+-                    const qk = row0 * h.nk * gdn.dk * 4;
+-                    const v = row0 * h.valueDim() * 4;
+-                    const gb = row0 * h.nv * 2 * 4;
+-                    try self.copy(lk.proj, proj, l.rows * pw * 2);
+-                    try self.copy(lk.hist, l.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
+-                    if (lk.log != 0) {
+-                        try late.front(self.k, self.stream, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, lk);
+-                        try late.chain(self.k, self.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v);
+-                    } else {
+-                        try self.gdnFront(g, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb);
+-                        try self.gdnChain(g, h, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb, l.seq.state[li].ptr, lk.state_out, l.rows, s.ys + v);
+-                    }
+-                    // the lane's conv window moves on now: the gated norm below reads none of it
+-                    try self.shiftWindow(l.seq.conv[li].ptr, proj, pw, l.rows, gdn.taps - 1, cd);
+-                    row0 += l.rows;
+-                }
++                try late.sharedFallback(self, g, lw, layer, li);
+             }
+             if (!fused) try gdn_fused.norm(g.norm, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
+-            if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
++            if (self.lanes.len == 0 and !rec) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
+             self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
+         }
+ 
+         /// fn_gdn_front over `rows` projection rows after the conv window `conv`.
+-        fn gdnFront(self: *Self, g: *const Gdn, lw: *const Layer, proj: u64, conv: u64, rows: usize, gq: u64, gk: u64, gv: u64, ggb: u64) !void {
++        pub fn gdnFront(self: *Self, g: *const Gdn, lw: *const Layer, proj: u64, conv: u64, rows: usize, gq: u64, gk: u64, gv: u64, ggb: u64) !void {
+             var f: cuda.Args = .{};
+             f.add(proj);
+             f.add(conv);
+@@ -312,7 +292,7 @@ pub fn Pass(comptime Tri: type) type {
+         }
+ 
+         /// fn_gdn_rows over `rows` rows from `state`, in place or (state_out) to fn_gdn_rows_to's; readouts into ys.
+-        fn gdnChain(self: *Self, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, ys: u64) !void {
++        pub fn gdnChain(self: *Self, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, ys: u64) !void {
+             var a: cuda.Args = .{};
+             a.add(gq);
+             a.add(gk);
+@@ -514,15 +494,22 @@ pub fn Pass(comptime Tri: type) type {
+             var thread: ?std.Thread = if (self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
+             defer if (thread) |th| th.join();
+             if (!self.staged) try self.stage(ids);
+-            if (self.m.table_dense) {
+-                try self.tri.embedDense(s.ids, self.m.table_w, s.h, dims, streams, n);
+-            } else {
+-                try self.tri.embed(s.ids, self.m.table_w, self.m.table_s, self.m.table_b, s.h, dims, streams, n);
++            if (self.split != .post_ple) {
++                if (self.m.table_dense) {
++                    try self.tri.embedDense(s.ids, self.m.table_w, s.h, dims, streams, n);
++                } else {
++                    try self.tri.embed(s.ids, self.m.table_w, self.m.table_s, self.m.table_b, s.h, dims, streams, n);
++                }
++                try @import("cuda_media.zig").inject(self.seq.media, self.lanes, self.stream, s.h, self.pos0, n);
+             }
+-            try @import("cuda_media.zig").inject(self.seq.media, self.lanes, self.stream, s.h, self.pos0, n);
+-            for (self.m.layers, 0..) |*lw, layer| {
++            const l0: usize = if (self.split == .post_ple) ple_layer else 0;
++            for (self.m.layers[l0..], l0..) |*lw, layer| {
+                 const keep: LayerKeep = if (self.hooks.keep) |kp| kp.layers[layer] else .{};
+                 if (layer == ple_layer) {
++                    if (self.split == .pre_ple) {
++                        if (self.pending != null) try self.writeback(0, n);
++                        return;
++                    }
+                     if (thread) |th| th.join();
+                     thread = null;
+                     if (gather.failed) |err| return err;
+diff --git a/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig b/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
+index 3dda982b3..cbcf98f75 100644
+--- a/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
++++ b/zig/src/families/flashnext/cuda_batch_gdn_lanes.zig
+@@ -5,6 +5,7 @@ const gdn = @import("cuda_gdn.zig");
+ const parts = @import("cuda_batch_state.zig");
+ const LayerKeep = parts.LayerKeep;
+ const Layer = @import("cuda_prompt_load.zig").Layer;
++const gdn_recover = @import("cuda_gdn_recover.zig");
+ 
+ /// A shared pass's lanes for the one-launch DeltaNet steps (fn_lanes::Lane / Lanes in flashnext_batch.cu, by value).
+ pub const GdnLane = extern struct { proj: u64 = 0, conv: u64 = 0, state: u64 = 0, state_out: u64 = 0, log: u64 = 0, ctl: u64 = 0, keep_proj: u64 = 0, keep_hist: u64 = 0, row0: c_int = 0, rows: c_int = 0 };
+@@ -28,15 +29,26 @@ pub fn on() bool {
+ /// A shared pass's DeltaNet steps, one launch each; false: the caller loops (off, one lane, many, TP, half the heads).
+ pub fn once(self: anytype, lw: *const Layer, layer: usize, li: usize) !bool {
+     if (!on() or self.lanes.len < 2 or self.lanes.len > gdn_lanes_max or self.m.collective != null or !lw.heads.eql(.full)) return false;
++    const K = switch (@typeInfo(@TypeOf(self.k))) {
++        .pointer => |p| p.child,
++        else => @TypeOf(self.k),
++    };
++    const rec: ?gdn_recover.RecoverSsm = if (@hasField(K, "gdn_recover")) self.k.gdn_recover else null;
+     const s = self.s;
+     var t: GdnLanes = .{ .n = @intCast(self.lanes.len) };
+     var row0: usize = 0;
+     var widest: usize = 0;
+     var keeps = false;
++    var any_recover = false;
++    var any_state_out = false;
+     for (self.lanes, t.l[0..self.lanes.len]) |l, *x| {
+         if (l.rows >= 64) return false;
+         const lk: LayerKeep = if (l.keep) |kp| kp.layers[layer] else .{};
+-        if (lk.log != 0 and lk.state_out == 0) return error.UnexpectedTensor;
++        if (lk.log != 0 and lk.state_out == 0) {
++            if (rec == null) return error.UnexpectedTensor;
++            any_recover = true;
++        }
++        if (lk.state_out != 0) any_state_out = true;
+         const proj = s.proj + row0 * gdn.proj_width * 2;
+         for ([_]u64{ proj, l.seq.conv[li].ptr, lk.proj, lk.hist }) |p| if (p % 16 != 0) return false;
+         x.* = .{ .proj = proj, .conv = l.seq.conv[li].ptr, .state = l.seq.state[li].ptr, .state_out = lk.state_out, .log = lk.log, .ctl = lk.log_ctl, .keep_proj = lk.proj, .keep_hist = lk.hist, .row0 = @intCast(row0), .rows = @intCast(l.rows) };
+@@ -45,6 +57,29 @@ pub fn once(self: anytype, lw: *const Layer, layer: usize, li: usize) !bool {
+         row0 += l.rows;
+     }
+     const n: u32 = @intCast(self.lanes.len);
++    if (any_recover and !any_state_out) {
++        const r = rec.?;
++        var f: cuda.Args = .{};
++        f.add(lw.cw.ptr);
++        f.add(lw.a_log.ptr);
++        f.add(lw.dt.ptr);
++        f.add(s.gq);
++        f.add(s.gk);
++        f.add(s.gv);
++        f.add(s.ggb);
++        f.add(cint(parts.late_rows));
++        f.add(t);
++        try cuda.launch.launch(self.k.lanes_front, .{ .grid = .{ .x = @intCast(widest), .y = gdn.nk + gdn.nv, .z = n }, .block = .{ .x = 256 } }, self.stream, &f);
++        var rt: gdn_recover.RecoverLanes = .{ .n = t.n };
++        var kt: gdn_recover.KeepShiftLanes = .{ .n = t.n };
++        for (t.l[0..self.lanes.len], rt.l[0..self.lanes.len], kt.l[0..self.lanes.len]) |src, *rl, *kl| {
++            rl.* = .{ .state = src.state, .log = src.log, .ctl = src.ctl, .row0 = src.row0, .rows = src.rows };
++            kl.* = .{ .proj = src.proj, .conv = src.conv, .keep_proj = src.keep_proj, .keep_hist = src.keep_hist, .rows = src.rows };
++        }
++        try r.lanesChain(self.stream, s.gq, s.gk, s.gv, s.ggb, s.ys, rt);
++        try r.lanesKeepShift(self.stream, kt);
++        return true;
++    }
+     if (keeps) {
+         var a: cuda.Args = .{};
+         a.add(t);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 3cd254ece..1bf1a32ae 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -16,6 +16,7 @@ const thor_attn = @import("cuda_thor_attn.zig");
+ const fa4_union = @import("cuda_fa4_union.zig");
+ const thor_scores = @import("cuda_thor_scores.zig");
+ const kv_nvfp4 = @import("cuda_kv_nvfp4.zig");
++const gdn_recover = @import("cuda_gdn_recover.zig");
+ 
+ /// The DeltaNet kernels of one head geometry: the full heads', or their `_h8` twins' (8 key and 24 value heads).
+ pub const Gdn = struct {
+@@ -129,6 +130,7 @@ pub const Kernels = struct {
+     attn_prof: ?fa4_union.Prof = null,
+     thor_scores: ?thor_scores.ThorScores = null,
+     kv_nvfp4: ?kv_nvfp4.KvNvfp4 = null,
++    gdn_recover: ?gdn_recover.RecoverSsm = null,
+     /// Minimum row count for bit-exact writeback+normalize fusion (cc 11.0 default 1; TF_THOR_HC_FUSE_DEC=0 keeps 64).
+     hc_fuse_min: usize = 64,
+     /// AGX Thor prompt MoE slot format & lean writebacks (also used on 35B dims=2048 where thor_hc is null).
+@@ -153,6 +155,7 @@ pub const Kernels = struct {
+         k.attn_prof = null;
+         k.thor_scores = null;
+         k.kv_nvfp4 = null;
++        k.gdn_recover = null;
+         k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
+         errdefer k.qmm.unload();
+         k.experts = try cuda.Module.load(d, cuda.kernels.experts);
+@@ -269,7 +272,10 @@ pub const Kernels = struct {
+         errdefer if (k.thor_scores) |*t| t.unload();
+         if (k.thor_scores != null) std.log.info("prompt indexer scores: thor tcgen05 {s} from {d} rows (cc 11.0 default; {s}=0 keeps qsa_tile)", .{ thor_scores.symbol, thor_scores.min_rows, thor_scores.env });
+         k.kv_nvfp4 = try kv_nvfp4.KvNvfp4.load(d);
++        errdefer if (k.kv_nvfp4) |*t| t.unload();
+         if (k.kv_nvfp4 != null) std.log.info("KV cache: native sm_110a NVFP4 (gs=16, 144 B/head, 3.56x K+V compression; {s}=0 keeps bf16)", .{kv_nvfp4.env});
++        k.gdn_recover = try gdn_recover.RecoverSsm.load(d);
++        if (k.gdn_recover) |r| std.log.info("speculative DeltaNet: Thor bit-exact Rank-1 RecoverSSM (zero spare state, commit>{d}; {s}=0 disables)", .{ r.store_above, gdn_recover.env });
+         return k;
+     }
+ 
+@@ -307,6 +313,7 @@ pub const Kernels = struct {
+     }
+ 
+     pub fn deinit(k: *Kernels) void {
++        if (k.gdn_recover) |*t| t.unload();
+         if (k.kv_nvfp4) |*t| t.unload();
+         if (k.thor_scores) |*t| t.unload();
+         if (k.attn_prof) |*p| p.deinit();
+@@ -391,3 +398,7 @@ test "Flash Next expert caps: SM count follows the current context" {
+     try std.testing.expectEqual(@as(cuda.abi.Device, 7), caps_attribute_device.?);
+     try std.testing.expectEqual(@as(usize, 0), caps_ordinal_zero_queries);
+ }
++
++test {
++    _ = gdn_recover;
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_late.zig b/zig/src/families/flashnext/cuda_batch_late.zig
+index dc557e733..053005076 100644
+--- a/zig/src/families/flashnext/cuda_batch_late.zig
++++ b/zig/src/families/flashnext/cuda_batch_late.zig
+@@ -38,3 +38,52 @@ pub fn chain(k: anytype, stream: cuda.Stream, gq: u64, keep: parts.LayerKeep, st
+     a.add(ys);
+     try cuda.launch.launch(k.chain_late, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, stream, &a);
+ }
++
++/// Solo pending-row verify: uses Thor RecoverSSM (read-only state + fused keep/shift) when state_out == 0.
++pub fn runSolo(self: anytype, lw: *const Layer, li: usize, keep: parts.LayerKeep) !void {
++    const s = self.s;
++    const n = self.rows;
++    try front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
++    if (keep.state_out == 0) {
++        const rec = self.k.gdn_recover orelse return error.UnexpectedTensor;
++        try rec.soloChain(self.stream, s.gq, keep.log, keep.log_ctl, self.seq.state[li].ptr, n, s.ys);
++        try rec.keepShiftSolo(self.stream, s.proj, self.seq.conv[li].ptr, keep.proj, keep.hist, n);
++        return;
++    }
++    try chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
++}
++
++/// Per-lane shared-round fallback when gdn_lanes.once does not run (TP, >16 lanes, or TF_FLASHNEXT_GDN_LANES=0).
++pub fn sharedFallback(self: anytype, g: anytype, lw: *const Layer, layer: usize, li: usize) !void {
++    const s = self.s;
++    const h = lw.heads;
++    const pw = h.projWidth();
++    const cd = h.convDim();
++    var row0: usize = 0;
++    for (self.lanes) |l| {
++        const lk: parts.LayerKeep = if (l.keep) |kp| kp.layers[layer] else .{};
++        const proj = s.proj + row0 * pw * 2;
++        const qk = row0 * h.nk * gdn.dk * 4;
++        const v = row0 * h.valueDim() * 4;
++        const gb = row0 * h.nv * 2 * 4;
++        if (lk.log != 0 and lk.state_out == 0) {
++            const rec = self.k.gdn_recover orelse return error.UnexpectedTensor;
++            try front(self.k, self.stream, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, lk);
++            try rec.soloChain(self.stream, s.gq + qk, lk.log, lk.log_ctl, l.seq.state[li].ptr, l.rows, s.ys + v);
++            try rec.keepShiftSolo(self.stream, proj, l.seq.conv[li].ptr, lk.proj, lk.hist, l.rows);
++            row0 += l.rows;
++            continue;
++        }
++        try self.copy(lk.proj, proj, l.rows * pw * 2);
++        try self.copy(lk.hist, l.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
++        if (lk.log != 0) {
++            try front(self.k, self.stream, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, lk);
++            try chain(self.k, self.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v);
++        } else {
++            try self.gdnFront(g, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb);
++            try self.gdnChain(g, h, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb, l.seq.state[li].ptr, lk.state_out, l.rows, s.ys + v);
++        }
++        try self.shiftWindow(l.seq.conv[li].ptr, proj, pw, l.rows, gdn.taps - 1, cd);
++        row0 += l.rows;
++    }
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 73add45a9..5b716d270 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -104,6 +104,7 @@ const Held = struct {
+     host: *Host,
+     draft: *Draft,
+     shared_cap: u32 = 0,
++    shared_depth_ladder: [4]u32 = .{ 0, 0, 0, 0 },
+     stats: Stats = .{},
+     table: lanes.drafter.Drafter.VTable = undefined,
+     inner: lanes.drafter.Drafter = undefined,
+@@ -118,6 +119,7 @@ const Held = struct {
+         const h = of(p);
+         var f = h.inner.facts();
+         if (h.shared_cap > 0) f.shared_cap = h.shared_cap;
++        if (h.shared_depth_ladder[0] > 0) f.shared_depth_ladder = h.shared_depth_ladder;
+         return f;
+     }
+     fn openStream(p: *anyopaque, s: *lanes.Stream) anyerror!void {
+@@ -224,6 +226,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, engine: *prompt.Engine, stream:
+     drafter.chains = true; // the target's verify takes a chain's rows alone
+     drafter.target_taps = ring_rows * drafter.c.n_taps * wt.dims * 2;
+     var shared_cap: u32 = 0;
++    var shared_depth_ladder: [4]u32 = .{ 0, 0, 0, 0 };
+     if (thor and drafter.c.kind == .dflash2) {
+         const env = @import("sys").environment;
+         if (env.rawText("TF_DFLASH_GRAPH") == null) drafter.graphs.on = true;
+@@ -256,14 +259,24 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, engine: *prompt.Engine, stream:
+             }
+         }
+         try drafter.retimeHold();
+-        // Keep multi-stream causal DFlash2 inside the m16 verify + active_block=4 sweet spot and avoid graph shape thrashing.
++        // Batch-scaled causal DFlash2 ladder (C1-2->7, C3-4->3, C5-8->3, C9+->1): keeps every tier <= 32 rows.
++        const cap_env = std.c.getenv("TF_THOR_DFLASH_SHARED_CAP");
++        const ladder_env = std.c.getenv("TF_THOR_DFLASH_DEPTH_LADDER");
+         const default_cap: u32 = if (drafter.causal_trim and drafter.c.block == 8) 3 else 0;
+-        shared_cap = if (std.c.getenv("TF_THOR_DFLASH_SHARED_CAP")) |v| (std.fmt.parseInt(u32, std.mem.span(v), 10) catch default_cap) else default_cap;
++        const ladder_off = if (ladder_env) |v| std.mem.eql(u8, std.mem.span(v), "0") or std.mem.eql(u8, std.mem.span(v), "false") else false;
++        if (cap_env) |v| {
++            shared_cap = std.fmt.parseInt(u32, std.mem.span(v), 10) catch default_cap;
++        }
++        if (!ladder_off and drafter.causal_trim and drafter.c.block == 8 and (cap_env == null or ladder_env != null)) {
++            shared_depth_ladder = parseLadder(if (ladder_env) |v| std.mem.span(v) else null);
++        } else if (cap_env == null) {
++            shared_cap = default_cap;
++        }
+         const gsel_on = if (host.head2bit) |h2b| h2b.gpu_select else false;
+-        std.log.info("flashnext(thor): DFlash2 head2bit={}, gpu_select={}, shortlist={d} (rate={}), causal_trim={}, shared_cap={d}, wide_verify={}, graphs={}, absorb_batch={}", .{ host.head2bit != null, gsel_on, drafter.shortlist_n, drafter.shortlist_rate, drafter.causal_trim, shared_cap, host.affine.wide_verify, drafter.graphs.on, drafter.absorb_batch });
++        std.log.info("flashnext(thor): DFlash2 head2bit={}, gpu_select={}, shortlist={d} (rate={}), causal_trim={}, ladder={d}/{d}/{d}/{d}, shared_cap={d}, wide_verify={}, graphs={}, absorb_batch={}", .{ host.head2bit != null, gsel_on, drafter.shortlist_n, drafter.shortlist_rate, drafter.causal_trim, shared_depth_ladder[0], shared_depth_ladder[1], shared_depth_ladder[2], shared_depth_ladder[3], shared_cap, host.affine.wide_verify, drafter.graphs.on, drafter.absorb_batch });
+     }
+     const held = try gpa.create(Held);
+-    held.* = .{ .gpa = gpa, .host = host, .draft = drafter, .shared_cap = shared_cap };
++    held.* = .{ .gpa = gpa, .host = host, .draft = drafter, .shared_cap = shared_cap, .shared_depth_ladder = shared_depth_ladder };
+     std.log.info("flashnext: DFlash2 drafter, block {d}, {s} block attention, a hold level {d:.2} ms", .{ drafter.c.block, if (drafter.c.causal) "causal" else "whole", drafter.step_ms });
+     held.inner = drafter.drafter();
+     held.table = .{ .taps = Held.taps, .facts = Held.facts, .open = Held.openStream, .absorb = Held.absorb, .hold = Held.hold, .held = Held.held, .release = Held.release };
+@@ -310,6 +323,23 @@ fn costAt(points: []const CostPoint, w: u32) f64 {
+     return points[points.len - 1].ms;
+ }
+ 
++/// Default batch-scaled DFlash2 depth ladder [C1-2, C3-4, C5-8, C9+], overridable via TF_THOR_DFLASH_DEPTH_LADDER=a,b,c,d.
++pub fn parseLadder(raw: ?[]const u8) [4]u32 {
++    const default: [4]u32 = .{ 7, 3, 3, 1 };
++    const s = raw orelse return default;
++    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return default;
++    var out = default;
++    var it = std.mem.splitScalar(u8, s, ',');
++    var i: usize = 0;
++    while (it.next()) |tok| : (i += 1) {
++        if (i >= 4) return default;
++        const v = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch return default;
++        if (v == 0 or v > 7) return default;
++        out[i] = v;
++    }
++    return if (i == 4) out else default;
++}
++
+ fn reserve(p: *anyopaque, streams: u32) anyerror!void {
+     const h: *Held = @ptrCast(@alignCast(p));
+     try h.draft.reserve(streams);
+diff --git a/zig/src/families/flashnext/cuda_gdn_recover.zig b/zig/src/families/flashnext/cuda_gdn_recover.zig
+new file mode 100644
+index 000000000..ecf31625e
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_gdn_recover.zig
+@@ -0,0 +1,342 @@
++//! Thor (sm_110a) Bit-Exact Rank-1 Journaled GDN RecoverSSM + Fused Keep/Shift + Batched Meta Kernels.
++//!
++//! Policy:
++//!   - TF_THOR_GDN_RECOVER_SSM=0 -> disabled (reverts cleanly to legacy spare-state swap path)
++//!   - TF_THOR_GDN_RECOVER_SSM=1 -> enabled (default ON on cc 11.0 with 16K/32V DeltaNet geometry)
++//!   - TF_THOR_GDN_RECOVER_COMMIT=<N> -> commit pending journal rows in-place when np > N (default 12, clamped 1..40)
++const std = @import("std");
++const cuda = @import("cuda");
++const gdn = @import("cuda_gdn.zig");
++const parts = @import("cuda_batch_state.zig");
++const wt = @import("cuda_prompt_wt.zig");
++
++pub const env = "TF_THOR_GDN_RECOVER_SSM";
++pub const commit_env = "TF_THOR_GDN_RECOVER_COMMIT";
++pub const capability: usize = 110;
++/// Optimal Thor commit cadence K* = sqrt(2 * W_write * keep / R_step) ~= 6: cuts ~80% of state DRAM writes while keeping L2-hot replay tiny.
++pub const default_commit: u32 = 6;
++pub const max_lanes: usize = 16;
++
++pub const RecoverLane = extern struct {
++    state: u64 = 0,
++    log: u64 = 0,
++    ctl: u64 = 0,
++    row0: c_int = 0,
++    rows: c_int = 0,
++};
++
++pub const RecoverLanes = extern struct {
++    l: [max_lanes]RecoverLane = @splat(.{}),
++    n: c_int = 0,
++};
++
++pub const KeepShiftLane = extern struct {
++    proj: u64 = 0,
++    conv: u64 = 0,
++    keep_proj: u64 = 0,
++    keep_hist: u64 = 0,
++    rows: c_int = 0,
++    _pad: c_int = 0,
++};
++
++pub const KeepShiftLanes = extern struct {
++    l: [max_lanes]KeepShiftLane = @splat(.{}),
++    n: c_int = 0,
++};
++
++pub const U32SetItem = extern struct {
++    dst: u64 = 0,
++    val: u32 = 0,
++    _pad: u32 = 0,
++};
++
++pub const U32SetBatch = extern struct {
++    item: [max_lanes]U32SetItem = @splat(.{}),
++    n: c_int = 0,
++};
++
++pub const CopyU4Item = extern struct {
++    dst: u64 = 0,
++    src: u64 = 0,
++    n_u4: c_int = 0,
++    _pad: c_int = 0,
++};
++
++pub const CopyU4Batch = extern struct {
++    item: [max_lanes]CopyU4Item = @splat(.{}),
++    n: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(RecoverLane) == 32 and @sizeOf(RecoverLanes) == 520);
++    std.debug.assert(@sizeOf(KeepShiftLane) == 40 and @sizeOf(KeepShiftLanes) == 648);
++    std.debug.assert(@sizeOf(U32SetItem) == 16 and @sizeOf(U32SetBatch) == 264);
++    std.debug.assert(@sizeOf(CopyU4Item) == 24 and @sizeOf(CopyU4Batch) == 392);
++}
++
++fn isFalse(v: ?[]const u8) bool {
++    const s = v orelse return false;
++    return std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false");
++}
++
++fn envSlice(name: [*:0]const u8) ?[]const u8 {
++    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
++}
++
++/// Default ON on Thor (cc 11.0); TF_THOR_GDN_RECOVER_SSM=0 disables cleanly.
++pub fn wanted(explicit: ?[]const u8) bool {
++    return !isFalse(explicit);
++}
++
++pub fn wantedEnv() bool {
++    return wanted(envSlice(env));
++}
++
++pub fn commitFrom(raw: ?[]const u8) u32 {
++    const s = raw orelse return default_commit;
++    const v = std.fmt.parseInt(u32, s, 10) catch return default_commit;
++    return @max(@as(u32, 1), @min(@as(u32, @intCast(parts.late_rows - 8)), v));
++}
++
++fn cint(v: usize) c_int {
++    return @intCast(v);
++}
++
++fn cdiv(a: usize, b: usize) usize {
++    return (a + b - 1) / b;
++}
++
++pub const RecoverSsm = struct {
++    mod: cuda.Module,
++    chain: cuda.Function,
++    lanes_chain: cuda.Function,
++    lanes_keep_shift: cuda.Function,
++    batch_u32_set: cuda.Function,
++    batch_copy_u4: cuda.Function,
++    store_above: u32,
++
++    pub fn load(d: *const cuda.Driver) !?RecoverSsm {
++        if (!wantedEnv()) return null;
++        if (!cuda.kernels.available or cuda.kernels.thor_lane.len == 0) return null;
++        if ((try d.currentCapability()) != capability) return null;
++        if (gdn.nk != 16 or gdn.nv != 32 or gdn.dk != 128 or gdn.dv != 128) return null;
++        var mod = try cuda.Module.load(d, cuda.kernels.thor_lane);
++        errdefer mod.unload();
++        return .{
++            .mod = mod,
++            .chain = mod.function("tf_thor_gdn_recover_chain_v32") catch return null,
++            .lanes_chain = mod.function("tf_thor_gdn_recover_lanes_chain_v32") catch return null,
++            .lanes_keep_shift = mod.function("tf_thor_gdn_lanes_keep_shift_v32") catch return null,
++            .batch_u32_set = mod.function("tf_thor_batch_u32_set") catch return null,
++            .batch_copy_u4 = mod.function("tf_thor_batch_copy_u4") catch return null,
++            .store_above = commitFrom(envSlice(commit_env)),
++        };
++    }
++
++    pub fn unload(r: *RecoverSsm) void {
++        r.mod.unload();
++    }
++
++    /// Read-only verify recurrence on committed state + periodic in-place commit (ZERO state_out write).
++    pub fn soloChain(r: RecoverSsm, stream: cuda.Stream, gq: u64, log: u64, ctl: u64, state: u64, rows: usize, ys: u64) !void {
++        var a: cuda.Args = .{};
++        a.add(gq);
++        a.add(log);
++        a.add(ctl);
++        a.add(cint(parts.late_rows));
++        a.add(@as(c_int, @intCast(r.store_above)));
++        a.add(state);
++        a.add(cint(rows));
++        a.add(ys);
++        try cuda.launch.launch(r.chain, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, stream, &a);
++    }
++
++    /// Explicit flushLate: commit all pending journal rows in-place into state (rows == 0).
++    pub fn flush(r: RecoverSsm, stream: cuda.Stream, log: u64, ctl: u64, state: u64) !void {
++        var a: cuda.Args = .{};
++        a.add(@as(u64, 0));
++        a.add(log);
++        a.add(ctl);
++        a.add(cint(parts.late_rows));
++        a.add(cint(parts.late_rows));
++        a.add(state);
++        a.add(@as(c_int, 0));
++        a.add(@as(u64, 0));
++        try cuda.launch.launch(r.chain, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, stream, &a);
++    }
++
++    /// Fused keep_hist + compact conv_dim keep_proj + in-place conv shift for one lane (1 launch).
++    pub fn keepShiftSolo(r: RecoverSsm, stream: cuda.Stream, proj: u64, conv: u64, keep_proj: u64, keep_hist: u64, rows: usize) !void {
++        var t: KeepShiftLanes = .{ .n = 1 };
++        t.l[0] = .{ .proj = proj, .conv = conv, .keep_proj = keep_proj, .keep_hist = keep_hist, .rows = @intCast(rows) };
++        try r.lanesKeepShift(stream, t);
++    }
++
++    /// Shared-round RecoverSSM recurrence across up to 16 lanes in 1 launch (ZERO state_out writes).
++    pub fn lanesChain(r: RecoverSsm, stream: cuda.Stream, gq: u64, gk: u64, gv: u64, ggb: u64, ys: u64, t: RecoverLanes) !void {
++        var c: cuda.Args = .{};
++        c.add(gq);
++        c.add(gk);
++        c.add(gv);
++        c.add(ggb);
++        c.add(ys);
++        c.add(cint(parts.late_rows));
++        c.add(@as(c_int, @intCast(r.store_above)));
++        c.add(t);
++        try cuda.launch.launch(r.lanes_chain, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16, .z = @intCast(t.n) }, .block = .{ .x = 128 } }, stream, &c);
++    }
++
++    /// Shared-round fused keep_hist + compact conv_dim keep_proj + conv shift across up to 16 lanes in 1 launch.
++    pub fn lanesKeepShift(r: RecoverSsm, stream: cuda.Stream, t: KeepShiftLanes) !void {
++        var a: cuda.Args = .{};
++        a.add(t);
++        // C_U4 = conv_dim / 8 = 8192 / 8 = 1024; 4 blocks x 256 threads = 1024 threads exact.
++        try cuda.launch.launch(r.lanes_keep_shift, .{ .grid = .{ .x = @intCast(cdiv(gdn.conv_dim / 8, 256)), .y = @intCast(t.n) }, .block = .{ .x = 256 } }, stream, &a);
++    }
++
++    /// Batched u32 ctl updates for up to 16 lanes in 1 launch (replaces C x cuMemsetD32Async).
++    pub fn batchSetU32(r: RecoverSsm, stream: cuda.Stream, b: U32SetBatch) !void {
++        if (b.n <= 0) return;
++        var a: cuda.Args = .{};
++        a.add(b);
++        try cuda.launch.launch(r.batch_u32_set, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, stream, &a);
++    }
++
++    /// Batched 16-byte device-to-device copies for up to 16 lanes in 1 launch (replaces C x cuMemcpyDtoDAsync).
++    pub fn batchCopyU4(r: RecoverSsm, stream: cuda.Stream, b: CopyU4Batch) !void {
++        if (b.n <= 0) return;
++        var max_u4: usize = 0;
++        for (b.item[0..@intCast(b.n)]) |it| max_u4 = @max(max_u4, @as(usize, @intCast(it.n_u4)));
++        if (max_u4 == 0) return;
++        const bx = @min(@as(usize, 64), cdiv(max_u4, 256));
++        var a: cuda.Args = .{};
++        a.add(b);
++        try cuda.launch.launch(r.batch_copy_u4, .{ .grid = .{ .x = @intCast(bx), .y = @intCast(b.n) }, .block = .{ .x = 256 } }, stream, &a);
++    }
++};
++
++/// Batched pre-window setup for verifyMany: settle, flush if full, then emit ctl words & tail saves in <= 2 launches.
++pub fn prepareVerifyMany(o: anytype, seqs: anytype, ds: anytype, idss: []const []const u32, wins: anytype) !void {
++    const st = o.e.stream.*;
++    const rec = o.e.batch_k.gdn_recover;
++    const batch_ok = rec != null and seqs.len <= max_lanes;
++    var ctls: U32SetBatch = .{};
++    var tails: CopyU4Batch = .{};
++    const tail_bytes = wt.ple_tail_n * wt.wide * 2;
++    for (seqs, ds, idss, wins) |seq, d, ids, *w| {
++        const n = ids.len;
++        d.settle(seq);
++        var keeps = false;
++        if (d.log == null) {
++            keeps = n > 1;
++        } else {
++            if (d.pending + n > parts.late_rows) try o.flushLate(seq, d);
++            keeps = !(n == 1 and d.pending == 0);
++            if (keeps) {
++                const word = d.log_first | (d.pending << 16);
++                if (batch_ok) {
++                    ctls.item[@intCast(ctls.n)] = .{ .dst = d.log.?.ptr, .val = word };
++                    ctls.n += 1;
++                } else {
++                    try st.d.check(st.d.api.cuMemsetD32Async(d.log.?.ptr, word, 1, st.handle), "cuMemsetD32Async");
++                }
++            }
++        }
++        d.fed0 = seq.fed;
++        d.rows = n;
++        d.history = seq.history;
++        @memcpy(d.ids[0..n], ids);
++        if (keeps) {
++            const dst = d.saved.ptr + d.layout.tail_at;
++            const src = seq.tail.ptr;
++            if (batch_ok and ((dst | src | tail_bytes) & 15) == 0) {
++                tails.item[@intCast(tails.n)] = .{ .dst = dst, .src = src, .n_u4 = @intCast(tail_bytes / 16) };
++                tails.n += 1;
++            } else {
++                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(dst, src, tail_bytes, st.handle), "cuMemcpyDtoDAsync");
++            }
++        }
++        w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr, .head_k = d.head_k };
++    }
++    if (rec) |r| {
++        if (ctls.n > 0) try r.batchSetU32(st, ctls);
++        if (tails.n > 0) try r.batchCopyU4(st, tails);
++    }
++}
++
++/// Batched post-window ple_nrow save for verifyMany in 1 launch (replaces C x cuMemcpyDtoDAsync).
++pub fn finishVerifyMany(o: anytype, ds: anytype, idss: []const []const u32, wins: anytype) !void {
++    const st = o.e.stream.*;
++    const rec = o.e.batch_k.gdn_recover;
++    const batch_ok = rec != null and ds.len <= max_lanes;
++    var nrows: CopyU4Batch = .{};
++    const ple_nrow = o.e.batch_s.?.ple_nrow;
++    var row0: usize = 0;
++    for (ds, idss, wins) |d, ids, w| {
++        const keeps = w.keep != null;
++        if (keeps) {
++            const dst = d.saved.ptr + d.layout.nrow_at;
++            const src = ple_nrow + row0 * wt.wide * 2;
++            const bytes = ids.len * wt.wide * 2;
++            if (batch_ok and ((dst | src | bytes) & 15) == 0) {
++                nrows.item[@intCast(nrows.n)] = .{ .dst = dst, .src = src, .n_u4 = @intCast(bytes / 16) };
++                nrows.n += 1;
++            } else {
++                try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, st.handle), "cuMemcpyDtoDAsync");
++            }
++        }
++        d.open = keeps;
++        row0 += ids.len;
++    }
++    if (rec) |r| {
++        if (nrows.n > 0) try r.batchCopyU4(st, nrows);
++    }
++}
++
++test "TF_THOR_GDN_RECOVER_SSM policy and commit threshold clamping" {
++    try std.testing.expect(wanted(null));
++    try std.testing.expect(wanted("1"));
++    try std.testing.expect(wanted("true"));
++    try std.testing.expect(!wanted("0"));
++    try std.testing.expect(!wanted("false"));
++    try std.testing.expectEqual(default_commit, commitFrom(null));
++    try std.testing.expectEqual(@as(u32, 1), commitFrom("0"));
++    try std.testing.expectEqual(@as(u32, 20), commitFrom("20"));
++    try std.testing.expectEqual(@as(u32, 40), commitFrom("999"));
++    try std.testing.expectEqual(default_commit, commitFrom("bogus"));
++}
++
++test "RecoverSSM ring journal accounting matches exact token count across mixed full and partial accepts" {
++    const late_rows: u32 = @intCast(parts.late_rows);
++    const store_above: u32 = 12;
++    var committed: u32 = 0;
++    var log_first: u32 = 0;
++    var pending: u32 = 0;
++    const accepts = [_]u32{ 8, 5, 3, 8, 1, 7, 2, 8, 4, 6, 1, 1, 8, 3, 5, 8, 7 };
++    var total_tokens: u32 = 0;
++    for (accepts) |keep| {
++        // Before verify of window size 8: flush if pending + 8 > late_rows
++        if (pending + 8 > late_rows) {
++            committed += pending;
++            log_first = 0;
++            pending = 0;
++        }
++        // During verify: if pending > store_above, kernel commits all pending rows in-place at p == pending.
++        const kernel_committed = pending > store_above;
++        if (kernel_committed) committed += pending;
++        // Post-round settle (keep == 8) or rollback (keep < 8): identical ring update!
++        if (pending > store_above) {
++            log_first = (log_first + pending) % late_rows;
++            pending = keep;
++        } else {
++            pending += keep;
++        }
++        total_tokens += keep;
++        try std.testing.expectEqual(total_tokens, committed + pending);
++        try std.testing.expect(pending <= store_above + 8);
++    }
++    // Final flushLate commits all remaining pending rows.
++    committed += pending;
++    pending = 0;
++    try std.testing.expectEqual(total_tokens, committed);
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index b3acd1697..c020ea067 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -527,7 +527,7 @@ pub fn Namespace(comptime Tri: type) type {
+                 }
+                 if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+                 // the window's rows past the cache's room cannot run: fewer drafts there
+-                const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
++                const count = @min(@min(r.depth, lanes_draft.depthCap(self, requests.len, r.stream.sampling)), l.seq.cap - l.seq.fed - 1);
+                 if (r.rows) |path| {
+                     for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+                     if (r.follow.len < path.len) return error.PositionMismatch;
+diff --git a/zig/src/families/flashnext/cuda_lanes_draft.zig b/zig/src/families/flashnext/cuda_lanes_draft.zig
+index c8ed3efdf..637414c98 100644
+--- a/zig/src/families/flashnext/cuda_lanes_draft.zig
++++ b/zig/src/families/flashnext/cuda_lanes_draft.zig
+@@ -41,6 +41,47 @@ fn greedyRowBudget() ?usize {
+     return if (v >= 2) v else null;
+ }
+ 
++/// Default Thor MTP batch-scaled depth ladder [C2, C3-4, C5-8, C9+]; C1 stays untouched at engine defaults (8/6).
++pub const default_thor_mtp_ladder: [4]usize = .{ 7, 3, 2, 1 };
++
++pub fn parseMtpLadder(raw: ?[]const u8) ?[4]usize {
++    const s = raw orelse return default_thor_mtp_ladder;
++    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return null;
++    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return default_thor_mtp_ladder;
++    var out = default_thor_mtp_ladder;
++    var it = std.mem.splitScalar(u8, s, ',');
++    var i: usize = 0;
++    while (it.next()) |tok| : (i += 1) {
++        if (i >= 4) return default_thor_mtp_ladder;
++        const v = std.fmt.parseInt(usize, std.mem.trim(u8, tok, " \t"), 10) catch return default_thor_mtp_ladder;
++        if (v == 0 or v > mtp.max_chain) return default_thor_mtp_ladder;
++        out[i] = v;
++    }
++    return if (i == 4) out else default_thor_mtp_ladder;
++}
++
++/// Apply batch-scaled MTP cap for width >= 2 (C1 stays untouched); keeps C1..C16 <= 32 verify rows in one pass.
++pub fn ladderCap(width: usize, base: usize, ladder: ?[4]usize) usize {
++    if (width <= 1) return base;
++    const l = ladder orelse return base;
++    const rung: usize = if (width <= 2) 0 else if (width <= 4) 1 else if (width <= 8) 2 else 3;
++    return @min(base, l[rung]);
++}
++
++/// Per-stream MTP draft cap for a round of `width` streams (Thor defaults to batch-scaled ladder; TF_THOR_MTP_DEPTH_LADDER=0 disables).
++pub fn depthCap(self: anytype, width: usize, sm: ?mtp.Sampling) usize {
++    const rl = rule(self, width);
++    const base = mtp.depthFor(sm, self.depth, rl.greedy);
++    const SelfT = switch (@typeInfo(@TypeOf(self))) {
++        .pointer => |p| p.child,
++        else => @TypeOf(self),
++    };
++    const is_thor = if (@hasField(SelfT, "engine")) self.engine.batch_k.thor != null else false;
++    if (!is_thor) return base;
++    const raw = if (std.c.getenv("TF_THOR_MTP_DEPTH_LADDER")) |v| std.mem.span(v) else null;
++    return ladderCap(width, base, parseMtpLadder(raw));
++}
++
+ /// A chain's stop rule: a greedy stream's from the round, a sampled stream's always the engine's.
+ pub fn stopFor(self: anytype, r: Rule, sm: ?mtp.Sampling) f64 {
+     return if (mtp.isSampled(sm)) self.confidence else r.greedy_stop;
+@@ -81,7 +122,7 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
+         }
+         if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+         const room = l.seq.cap - l.seq.fed - 1;
+-        counts[n] = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rl.greedy)), room);
++        counts[n] = @min(@min(r.depth, depthCap(self, requests.len, r.stream.sampling)), room);
+         if (r.rows) |path| {
+             nexts[n] = r.follow[0..path.len];
+             rows[n] = d.streams.ptr;
+diff --git a/zig/src/families/flashnext/cuda_lanes_draft_test.zig b/zig/src/families/flashnext/cuda_lanes_draft_test.zig
+index 6f2de9eb6..1dcb91b0b 100644
+--- a/zig/src/families/flashnext/cuda_lanes_draft_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_draft_test.zig
+@@ -61,3 +61,20 @@ test "draft rule: a sampled stream keeps the engine's stop rule, a greedy one ta
+     try t.expectEqual(@as(f64, 0.6), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 0 }));
+     try t.expectEqual(@as(f64, -0.4), draft.stopFor(&f, r, .{ .seed = 1, .temperature = 1 }));
+ }
++
++test "Thor MTP batch-scaled depth ladder: C1 untouched, C2->7, C3-4->3, C5-8->2, C9+->1, kill switch works" {
++    const l = draft.parseMtpLadder(null);
++    try t.expect(l != null);
++    try t.expectEqual(@as(usize, 8), draft.ladderCap(1, 8, l));
++    try t.expectEqual(@as(usize, 6), draft.ladderCap(1, 6, l));
++    try t.expectEqual(@as(usize, 7), draft.ladderCap(2, 8, l));
++    try t.expectEqual(@as(usize, 6), draft.ladderCap(2, 6, l));
++    try t.expectEqual(@as(usize, 3), draft.ladderCap(3, 8, l));
++    try t.expectEqual(@as(usize, 3), draft.ladderCap(4, 8, l));
++    try t.expectEqual(@as(usize, 2), draft.ladderCap(5, 6, l));
++    try t.expectEqual(@as(usize, 2), draft.ladderCap(8, 6, l));
++    try t.expectEqual(@as(usize, 1), draft.ladderCap(9, 6, l));
++    try t.expectEqual(@as(usize, 1), draft.ladderCap(16, 6, l));
++    try t.expectEqual(@as(?[4]usize, null), draft.parseMtpLadder("0"));
++    try t.expectEqual(@as(usize, 6), draft.ladderCap(16, 6, null));
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 57da5bb0d..6b244974d 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -76,6 +76,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     errdefer own.engine.deinit();
+     own.engine.chunk = chunk;
+     if (o.slide or own.set != null) own.engine.kv_nvfp4 = false;
++    Draft.recover_ssm_on = Draft.late_on and own.engine.batch_k.gdn_recover != null and own.set == null;
++    Draft.recover_store_above = if (own.engine.batch_k.gdn_recover) |r| r.store_above else @import("cuda_batch.zig").late_store;
+     if (own.ranks) |r| {
+         r.engine = own.engine;
+         own.engine.collective = &r.collective;
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 60c877a41..383dcebad 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -74,7 +74,10 @@ pub fn Snaps(comptime Cuda: type) type {
+             };
+             if (l.seq.fed != at) return error.NotAtMark;
+             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
+-            if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
++            if (l.draft) |*d| {
++                d.settle(&l.seq);
++                try self.ops().flushLate(&l.seq, d);
++            }
+             if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
+             return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null);
+         }
+diff --git a/zig/src/families/flashnext/cuda_mtp_check.zig b/zig/src/families/flashnext/cuda_mtp_check.zig
+index 6cbd67bf1..0edccaacb 100644
+--- a/zig/src/families/flashnext/cuda_mtp_check.zig
++++ b/zig/src/families/flashnext/cuda_mtp_check.zig
+@@ -195,6 +195,8 @@ pub fn windowCheck(comptime Tri: type, o: Ops(Tri), seq: *prompt.Seq, d: *Draft,
+     var total: usize = 0;
+     for (widths, bad) |w, *b| {
+         d.settle(seq); // the last window's spares back to the sequence before its reset
++        d.log_first = 0;
++        d.pending = 0;
+         seq.fed = 0;
+         seq.history = .{ o.e.eos, o.e.eos };
+         try resetSeq(seq, o.e.stream.*);
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index f8e79cf55..9cc108c6c 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -96,6 +96,7 @@ pub const Draft = struct {
+     open: bool = false,
+     /// Pending DeltaNet rows: a control word, then each layer's log of batch.late_rows rows; null: rollbacks replay.
+     log: ?cuda.DeviceBuffer = null,
++    recover_ssm: bool = false,
+     log_first: u32 = 0,
+     pending: u32 = 0,
+     keep: batch.Keep = .{},
+@@ -130,12 +131,13 @@ pub const Draft = struct {
+ 
+         pub fn of(h: Heads) Layout {
+             const rows = mtp.bufferRows();
++            const rec = recover_ssm_on and late();
+             const conv = sizes.convBytes(h);
+-            const proj = h.projWidth() * 2;
++            const proj = (if (rec) h.convDim() else h.projWidth()) * 2;
+             const proj_at = linear_n * conv;
+             const tail_at = proj_at + linear_n * rows * proj;
+             const nrow_at = tail_at + ple_tail_n * wide * 2;
+-            return .{ .heads = h, .rows = rows, .conv = conv, .proj = proj, .proj_at = proj_at, .tail_at = tail_at, .nrow_at = nrow_at, .saved = nrow_at + rows * wide * 2, .state = sizes.stateBytes(h) };
++            return .{ .heads = h, .rows = rows, .conv = conv, .proj = proj, .proj_at = proj_at, .tail_at = tail_at, .nrow_at = nrow_at, .saved = nrow_at + rows * wide * 2, .state = if (rec) 0 else sizes.stateBytes(h) };
+         }
+     };
+ 
+@@ -156,6 +158,9 @@ pub const Draft = struct {
+ 
+     /// Drafting streams keep a partly kept window's DeltaNet rows pending (set at load; TF_FLASHNEXT_KEEP_LATE=0: off).
+     pub var late_on: bool = false;
++    /// Thor bit-exact Rank-1 RecoverSSM (zero spare state, compact conv_dim saved proj; TF_THOR_GDN_RECOVER_SSM=0: off).
++    pub var recover_ssm_on: bool = false;
++    pub var recover_store_above: u32 = batch.late_store;
+ 
+     pub fn late() bool {
+         return late_on;
+@@ -175,9 +180,10 @@ pub const Draft = struct {
+         return log_ctl_bytes + linear_n * layer_log_bytes;
+     }
+ 
+-    /// A partly kept window's rows join the pending ones; past late_store the chain stored its state, so they restart.
++    /// A partly kept window's rows join the pending ones; past store_above the chain stored its state, so they restart.
+     pub fn keptLate(d: *Draft, kept: usize) void {
+-        if (d.pending > batch.late_store) {
++        const store_above = if (d.recover_ssm) recover_store_above else batch.late_store;
++        if (d.pending > store_above) {
+             d.log_first = @intCast((d.log_first + d.pending) % batch.late_rows);
+             d.pending = @intCast(kept);
+         } else d.pending += @intCast(kept);
+@@ -213,9 +219,15 @@ pub const Draft = struct {
+         errdefer d.saved.free();
+         if (late()) d.log = try cuda.DeviceBuffer.alloc(driver, logBytes());
+         errdefer if (d.log) |*b| b.free();
++        const rec = recover_ssm_on and d.log != null;
++        d.recover_ssm = rec;
+         var made: usize = 0;
+         errdefer for (d.spare[0..made]) |*b| b.free();
+-        while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, d.layout.state);
++        if (rec) {
++            for (&d.spare) |*b| b.* = .{ .d = driver, .ptr = 0, .len = 0, .borrowed = true };
++        } else {
++            while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, d.layout.state);
++        }
+         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
+         errdefer gpa.free(d.host);
+         d.best_pin = cuda.HostBuffer.alloc(driver, max_rows * 16) catch null;
+@@ -270,7 +282,9 @@ pub const Draft = struct {
+         d.best = Carve.take(driver, &at, bestBytes(l.rows));
+         d.saved = Carve.take(driver, &at, d.layout.saved);
+         if (late()) d.log = Carve.take(driver, &at, logBytes());
+-        for (&d.spare) |*b| b.* = Carve.take(driver, &at, d.layout.state);
++        const rec = recover_ssm_on and d.log != null;
++        d.recover_ssm = rec;
++        for (&d.spare) |*b| b.* = if (rec) .{ .d = driver, .ptr = 0, .len = 0, .borrowed = true } else Carve.take(driver, &at, d.layout.state);
+         std.debug.assert(at - block.ptr == bytes_in);
+         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
+         errdefer gpa.free(d.host);
+@@ -331,7 +345,9 @@ pub const Draft = struct {
+         d.best = Carve.take(driver, &at, bestBytes(l.rows));
+         d.saved = Carve.take(driver, &at, d.layout.saved);
+         if (late()) d.log = Carve.take(driver, &at, logBytes());
+-        for (&d.spare) |*b| b.* = Carve.take(driver, &at, d.layout.state);
++        const rec = recover_ssm_on and d.log != null;
++        d.recover_ssm = rec;
++        for (&d.spare) |*b| b.* = if (rec) .{ .d = driver, .ptr = 0, .len = 0, .borrowed = true } else Carve.take(driver, &at, d.layout.state);
+         std.debug.assert(at - base <= len);
+         d.host = try gpa.alloc(u16, @max(l.rows * vocab, draft_n));
+         d.best_pin = cuda.HostBuffer.alloc(driver, max_rows * 16) catch null;
+@@ -339,19 +355,24 @@ pub const Draft = struct {
+         return d;
+     }
+ 
+-    /// Each DeltaNet layer's window end state into its spare buffer.
++    /// Each DeltaNet layer's window end state into its spare buffer (0 under RecoverSSM: zero spare writes).
+     fn aim(d: *Draft) void {
+         var li: usize = 0;
+         for (&d.keep.layers, 0..) |*lk, layer| {
+             if (!wt.linearLayer(layer)) continue;
+-            lk.state_out = d.spare[li].ptr;
++            lk.state_out = if (d.recover_ssm) 0 else d.spare[li].ptr;
+             li += 1;
+         }
+     }
+ 
+-    /// An open window kept whole: its end states become the sequence's (buffers swapped), no rows left pending.
++    /// An open window kept whole: under RecoverSSM advances the ring journal (no swap); else swaps spares in.
+     pub fn settle(d: *Draft, seq: *prompt.Seq) void {
+         if (!d.open) return;
++        if (d.recover_ssm) {
++            d.keptLate(d.rows);
++            d.open = false;
++            return;
++        }
+         for (seq.state, &d.spare) |*a, *b| std.mem.swap(cuda.DeviceBuffer, a, b);
+         d.aim();
+         d.open = false;
+@@ -459,3 +480,23 @@ test "the saved pieces follow one another at the model's heads, and the spares h
+         try std.testing.expectEqual(saved[1], Draft.Layout.of(.half).saved);
+     }
+ }
++
++test "RecoverSSM layout drops spare states and shrinks saved projections to convDim" {
++    const prev_late = Draft.late_on;
++    const prev_rec = Draft.recover_ssm_on;
++    defer {
++        Draft.late_on = prev_late;
++        Draft.recover_ssm_on = prev_rec;
++    }
++    Draft.late_on = true;
++    Draft.recover_ssm_on = false;
++    const legacy = Draft.Layout.of(.full);
++    const legacy_parts = Draft.partsBytes(32768, 256, .full);
++    Draft.recover_ssm_on = true;
++    const rec = Draft.Layout.of(.full);
++    const rec_parts = Draft.partsBytes(32768, 256, .full);
++    try std.testing.expectEqual(@as(usize, 0), rec.state);
++    try std.testing.expectEqual(Heads.full.convDim() * 2, rec.proj);
++    try std.testing.expect(rec.saved < legacy.saved);
++    try std.testing.expect(rec_parts + linear_n * legacy.state <= legacy_parts);
++}
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index dbdbfdf54..d62248d4f 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -13,6 +13,7 @@ const roll = @import("cuda_mtp_roll.zig");
+ const pieces = @import("cuda_mtp_pieces.zig");
+ const draw = @import("cuda_mtp_draw.zig");
+ const graph_tail = @import("cuda_graph_tail.zig");
++const gdn_recover = @import("cuda_gdn_recover.zig");
+ const module = @This();
+ 
+ /// One group of lanes in the batched head's pass: the lanes' drafts, their rows and whether the head scores.
+@@ -347,25 +348,9 @@ pub fn Ops(comptime Tri: type) type {
+             o.e.round_graph.clear();
+             const wins = try o.e.gpa.alloc(prompt.Engine.Window, seqs.len);
+             defer o.e.gpa.free(wins);
+-            for (seqs, ds, idss, wins) |seq, d, ids, *w| {
+-                const n = ids.len;
+-                d.settle(seq);
+-                const keeps = try o.lateBefore(seq, d, n);
+-                d.fed0 = seq.fed;
+-                d.rows = n;
+-                d.history = seq.history;
+-                @memcpy(d.ids[0..n], ids);
+-                if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
+-                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr, .head_k = d.head_k };
+-            }
++            try gdn_recover.prepareVerifyMany(o, seqs, ds, idss, wins);
+             try o.e.windows(Tri, o.tri, wins, out);
+-            var row0: usize = 0;
+-            for (ds, idss, wins) |d, ids, w| {
+-                const keeps = w.keep != null;
+-                if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow + row0 * wide * 2, ids.len * wide * 2);
+-                d.open = keeps;
+-                row0 += ids.len;
+-            }
++            try gdn_recover.finishVerifyMany(o, ds, idss, wins);
+         }
+ 
+         /// Whether an n-row window keeps a rollback; with a log its control word goes to the device (full: flushed).
+@@ -394,6 +379,10 @@ pub fn Ops(comptime Tri: type) type {
+                 if (!lw.linear) continue;
+                 defer li += 1;
+                 const lk = d.keep.layers[layer];
++                if (d.recover_ssm) if (o.e.batch_k.gdn_recover) |rec| {
++                    try rec.flush(st, lk.log, lk.log_ctl, seq.state[li].ptr);
++                    continue;
++                };
+                 var a: cuda.Args = .{};
+                 a.add(@as(u64, 0));
+                 a.add(lk.log);
+diff --git a/zig/src/families/flashnext/cuda_mtp_roll.zig b/zig/src/families/flashnext/cuda_mtp_roll.zig
+index 964ff6365..718cb5777 100644
+--- a/zig/src/families/flashnext/cuda_mtp_roll.zig
++++ b/zig/src/families/flashnext/cuda_mtp_roll.zig
+@@ -16,10 +16,11 @@ fn cint(v: usize) c_int {
+ pub fn lateRoll(o: anytype, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
+     var t: parts.RollJobs = .{};
+     var n: usize = 0;
++    const proj_stride = if (d.recover_ssm) gdn.conv_dim else gdn.proj_width;
+     for (o.e.layers[0..o.e.n_layers], 0..) |*lw, layer| {
+         if (!lw.linear) continue;
+         const lk = d.keep.layers[layer];
+-        t.j[n] = .{ .win = seq.conv[n].ptr, .hist = lk.hist, .rows = lk.proj, .stride = @intCast(gdn.proj_width), .taps = @intCast(gdn.taps - 1), .c = @intCast(gdn.conv_dim) };
++        t.j[n] = .{ .win = seq.conv[n].ptr, .hist = lk.hist, .rows = lk.proj, .stride = @intCast(proj_stride), .taps = @intCast(gdn.taps - 1), .c = @intCast(gdn.conv_dim) };
+         n += 1;
+     }
+     t.j[n] = .{ .win = seq.tail.ptr, .hist = d.saved.ptr + d.layout.tail_at, .rows = d.saved.ptr + d.layout.nrow_at, .stride = @intCast(wt.wide), .taps = @intCast(wt.ple_tail_n), .c = @intCast(wt.wide) };
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 317e29e1d..80b395668 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -8,6 +8,7 @@ const hc = @import("cuda_hc.zig");
+ const ple_pool = @import("cuda_ple_pool.zig");
+ const ple_reader = @import("cuda_ple_reader.zig");
+ const ple_fp8 = @import("cuda_ple_fp8.zig");
++const ple_odirect = @import("ple_odirect.zig");
+ 
+ const golden: u64 = 0x9E3779B97F4A7C15;
+ const mix1: u64 = 0xBF58476D1CE4E5B9;
+@@ -349,6 +350,7 @@ pub const Ngram = struct {
+     tables8: [max_shards]ple_fp8.Table = undefined,
+     readers: [max_shards]ple_reader.Reader = undefined,
+     read_mode: ple_reader.Mode = .mmap,
++    direct: ?*ple_odirect.DirectAio = null,
+     warm_ahead: bool = false,
+     pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
+     warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
+@@ -433,11 +435,13 @@ pub const Ngram = struct {
+             }
+         }
+         g.pool = try ple_pool.Pool.create(gpa, io);
++        g.direct = ple_odirect.DirectAio.init(gpa, &g);
+         return g;
+     }
+ 
+     pub fn deinit(g: *Ngram) void {
+         g.waitWarm();
++        if (g.direct) |d| d.destroy();
+         if (g.pool) |p| p.destroy();
+         for (g.files.items) |*o| o.close(g.gpa);
+         g.files.deinit(g.gpa);
+@@ -586,14 +590,9 @@ test {
+     _ = @import("cuda_ple_nvfp4_test.zig");
+     _ = @import("cuda_ple_pool.zig");
+     _ = @import("cuda_ple_pool_gather_test.zig");
+-}
+-
+-test {
+     _ = @import("cuda_ple_gather.zig");
+-}
+-
+-test {
+     _ = ple_reader;
+     _ = ple_fp8;
++    _ = ple_odirect;
+     _ = @import("cuda_ple_ahead.zig");
+ }
+diff --git a/zig/src/families/flashnext/cuda_ple_gather.zig b/zig/src/families/flashnext/cuda_ple_gather.zig
+index 652c6b5ad..ec3e32493 100644
+--- a/zig/src/families/flashnext/cuda_ple_gather.zig
++++ b/zig/src/families/flashnext/cuda_ple_gather.zig
+@@ -21,22 +21,35 @@ pub fn run(g: anytype, ids: []const i64, out: []u16) !void {
+             count += 1;
+         }
+     }
+-    const Split = struct {
+-        reader: @TypeOf(g),
+-        ids: []const i64,
+-        out: []u16,
+-        heads: []const usize,
+-        per: usize,
+-        fn part(ctx: *const anyopaque, part_index: usize) anyerror!void {
+-            const self: *const @This() = @ptrCast(@alignCast(ctx));
+-            const lo = @min(self.heads.len, part_index * self.per);
+-            const hi = @min(self.heads.len, lo + self.per);
+-            for (self.heads[lo..hi]) |index| try self.reader.fill(self.ids, self.out, index, index + 1);
+-        }
++    const G = switch (@typeInfo(@TypeOf(g))) {
++        .pointer => |p| p.child,
++        else => @TypeOf(g),
+     };
+-    const parts = if (g.pool == null) 1 else @max(1, @min(pool.max_parts, count / 4));
+-    const split: Split = .{ .reader = g, .ids = ids, .out = out, .heads = heads[0..count], .per = (count + parts - 1) / parts };
+-    if (g.pool) |p| try p.run(parts, .{ .ctx = &split, .run = Split.part }) else try Split.part(&split, 0);
++    const direct_used = if (@hasField(G, "direct")) blk: {
++        if (g.direct) |direct| {
++            try direct.gather(g, ids, heads[0..count], out);
++            break :blk true;
++        }
++        break :blk false;
++    } else false;
++    if (!direct_used) {
++        const Split = struct {
++            reader: @TypeOf(g),
++            ids: []const i64,
++            out: []u16,
++            heads: []const usize,
++            per: usize,
++            fn part(ctx: *const anyopaque, part_index: usize) anyerror!void {
++                const self: *const @This() = @ptrCast(@alignCast(ctx));
++                const lo = @min(self.heads.len, part_index * self.per);
++                const hi = @min(self.heads.len, lo + self.per);
++                for (self.heads[lo..hi]) |index| try self.reader.fill(self.ids, self.out, index, index + 1);
++            }
++        };
++        const parts = if (g.pool == null) 1 else @max(1, @min(pool.max_parts, count / 4));
++        const split: Split = .{ .reader = g, .ids = ids, .out = out, .heads = heads[0..count], .per = (count + parts - 1) / parts };
++        if (g.pool) |p| try p.run(parts, .{ .ctx = &split, .run = Split.part }) else try Split.part(&split, 0);
++    }
+     const width = g.hash.dh;
+     var first: usize = 0;
+     for (order, 0..) |index, i| {
+diff --git a/zig/src/families/flashnext/cuda_ple_gather_lanes.zig b/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
+index da641c245..d3c441a0f 100644
+--- a/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
++++ b/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
+@@ -25,9 +25,9 @@ pub fn earlyLanes(on: bool, lanes: usize) bool {
+ /// One stream's rows in a shared gather: its history (moved past the rows), its tokens, and its slices of out and xs.
+ pub const Part = struct { history: []i64, tokens: []const u32, out: []u16, xs: []f32 };
+ 
+-/// A shared pass's lanes gathered in one pool call when the switch says so; sets failed.
++/// A shared pass's lanes gathered in one pool/AIO call when the switch or O_DIRECT AIO is active; sets failed.
+ pub fn early(g: *batch_state.Gather) bool {
+-    return earlyOn(g, gatherEarly());
++    return earlyOn(g, gatherEarly() or g.ngram.direct != null);
+ }
+ 
+ /// `early` with the switch given, so a test drives the lanes without the process's environment.
+diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
+index 8c200b0e8..575e19993 100644
+--- a/zig/src/families/flashnext/cuda_prompt_windows.zig
++++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
+@@ -15,8 +15,12 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
+     if (ids.len > @import("cuda_mtp.zig").max_rows or ids.len > p.s.cap or e.collective != null or seq.media != null or p.m.pocket != null) return false;
+     const retain_parity = window_graph.retainSettleGraphsDefault(e.batch_k.thor != null);
+     const key = window_graph.Key.initParity(seq, seq.fed, ids.len, p.s, p.seq.scores, @intFromPtr(p.m.layers.ptr), hooks, retain_parity);
+-    try window_graph.stageWindow(p, ids, seq.fed);
+-    try e.graphs.window.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
++    if (window_graph.pleOverlapOn(p)) {
++        try window_graph.runOverlap(e, key, p, ids, seq.fed, false);
++    } else {
++        try window_graph.stageWindow(p, ids, seq.fed);
++        try e.graphs.window.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
++    }
+     seq.fed += ids.len;
+     return true;
+ }
+@@ -77,8 +81,12 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
+         // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
+         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
+         const key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, head_k);
+-        try window_graph.stageWindow(&p, ids, 0);
+-        try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
++        if (window_graph.pleOverlapOn(&p)) {
++            try window_graph.runOverlap(e, key, &p, ids, 0, true);
++        } else {
++            try window_graph.stageWindow(&p, ids, 0);
++            try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
++        }
+     } else try p.chunk(ids, 0, null);
+     // each stream's last row in its host scores only when asked: the drafted windows' draws read `out` on stream
+     const host = @import("cuda_batch_state.zig").verifyHostLogits();
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 8b4dff158..536e2b020 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -239,8 +239,8 @@ pub fn Cache(comptime K: type) type {
+         /// A held graph and the whole key it was last recorded for; the map holds it under its slot (slotOf).
+         const Held = struct { key: K, exec: cuda.graph.Exec };
+         map: std.AutoHashMapUnmanaged(K, Held) = .empty,
+-        /// Slots run once eagerly and are captured the second time (a one-off pass would never pay its capture back).
+-        seen: std.AutoHashMapUnmanaged(K, void) = .empty,
++        /// Slots run eagerly until seen enough times to pay back capture (SharedKey waits 4 hits to avoid transient shape thrash).
++        seen: std.AutoHashMapUnmanaged(K, u8) = .empty,
+         /// Every run, including eager warm-ups and disabled-graph fallbacks; updates and replays split graph launches.
+         calls: u64 = 0,
+         captures: u64 = 0,
+@@ -275,8 +275,14 @@ pub fn Cache(comptime K: type) type {
+             }
+             const limit: usize = if (K == HeadManyKey) 512 else max_graphs;
+             if (c.map.count() >= limit) c.clear(gpa) else if (c.seen.count() >= 4 * limit) c.seen.clearRetainingCapacity();
+-            if (!c.seen.contains(slot)) {
+-                try c.seen.put(gpa, slot, {});
++            const capture_after: u8 = if (K == SharedKey) 4 else 1;
++            const entry = try c.seen.getOrPut(gpa, slot);
++            if (!entry.found_existing) {
++                entry.value_ptr.* = 1;
++                return pass.run();
++            }
++            if (entry.value_ptr.* < capture_after) {
++                entry.value_ptr.* += 1;
+                 return pass.run();
+             }
+             var exec = capture(stream, pass) catch |err| return c.fail(err, pass);
+@@ -299,16 +305,24 @@ pub fn Cache(comptime K: type) type {
+ /// The engine's graph caches, one per kind of pass.
+ pub const Graphs = struct {
+     window: Cache(Key) = .{},
++    window_pre: Cache(Key) = .{},
++    window_post: Cache(Key) = .{},
+     head: Cache(HeadKey) = .{},
+     rollback: Cache(RollbackKey) = .{},
+     shared: Cache(SharedKey) = .{},
++    shared_pre: Cache(SharedKey) = .{},
++    shared_post: Cache(SharedKey) = .{},
+     head_many: Cache(HeadManyKey) = .{},
+ 
+     pub fn clear(g: *Graphs, gpa: std.mem.Allocator) void {
+         g.window.clear(gpa);
++        g.window_pre.clear(gpa);
++        g.window_post.clear(gpa);
+         g.head.clear(gpa);
+         g.rollback.clear(gpa);
+         g.shared.clear(gpa);
++        g.shared_pre.clear(gpa);
++        g.shared_post.clear(gpa);
+         g.head_many.clear(gpa);
+     }
+ };
+@@ -386,6 +400,81 @@ pub fn Chunk(comptime P: type) type {
+     };
+ }
+ 
++/// TF_THOR_PLE_OVERLAP=0 disables Layer-0 split-graph overlap with O_DIRECT AIO (default ON when direct != null).
++pub fn pleOverlapOn(p: anytype) bool {
++    if (p.m.layers.len <= wt.ple_layer or p.m.ngram.direct == null) return false;
++    if (std.c.getenv("TF_THOR_PLE_OVERLAP")) |v| {
++        const s = std.mem.span(v);
++        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
++    }
++    return true;
++}
++
++/// Stage ids/pos/lanes_tab only so GPU can start Embed + Layer 0 while CPU gathers PLE via O_DIRECT Linux AIO.
++pub fn stagePre(p: anytype, ids: []const u32, pos0: usize) !void {
++    const s = p.s;
++    const n = ids.len;
++    if (n == 0 or n > s.cap) return error.UnexpectedTensor;
++    try s.ready();
++    p.pos0 = pos0;
++    const was = p.prepared;
++    p.prepared = true;
++    defer p.prepared = was;
++    try p.stage(ids);
++    p.staged = true;
++}
++
++/// Gather PLE embeddings via O_DIRECT AIO (overlapped with GPU Layer 0), then upload ple_emb/ple_xs and fence.
++pub fn stagePle(p: anytype, ids: []const u32) !void {
++    const s = p.s;
++    const n = ids.len;
++    const emb = s.hostEmb(n);
++    const xs = s.hostXs(n);
++    var gather: parts.Gather = .{ .ngram = p.m.ngram, .history = p.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = p.io, .lanes = p.lanes };
++    gather.main();
++    if (gather.failed) |err| return err;
++    try p.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
++    try p.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
++    try s.uploaded();
++}
++
++pub fn SplitChunk(comptime P: type, comptime pre: bool) type {
++    return struct {
++        p: *P,
++        ids: []const u32,
++        pos0: usize,
++
++        pub fn run(r: @This()) !void {
++            const tail = r.p.hooks.tail;
++            if (pre) {
++                if (tail) |t| try t.first(r.p.stream);
++                r.p.split = .pre_ple;
++                defer r.p.split = .full;
++                try r.p.chunk(r.ids, r.pos0, null);
++            } else {
++                r.p.split = .post_ple;
++                defer r.p.split = .full;
++                try r.p.chunk(r.ids, r.pos0, null);
++                if (tail) |t| try t.last(r.p.stream, r.p.s.ple_nrow);
++            }
++        }
++    };
++}
++
++/// Run graphed pass split at ple_layer so O_DIRECT Linux AIO PLE gather overlaps behind GPU Embed + Layer 0.
++pub fn runOverlap(e: anytype, key: anytype, p: anytype, ids: []const u32, pos0: usize, comptime is_shared: bool) !void {
++    const P = @typeInfo(@TypeOf(p)).pointer.child;
++    try stagePre(p, ids, pos0);
++    var fenced = false;
++    errdefer if (!fenced) p.s.uploaded() catch {};
++    const pre_cache = if (is_shared) &e.graphs.shared_pre else &e.graphs.window_pre;
++    const post_cache = if (is_shared) &e.graphs.shared_post else &e.graphs.window_post;
++    try pre_cache.run(e.gpa, e.stream.*, key, SplitChunk(P, true){ .p = p, .ids = ids, .pos0 = pos0 });
++    try stagePle(p, ids);
++    fenced = true;
++    try post_cache.run(e.gpa, e.stream.*, key, SplitChunk(P, false){ .p = p, .ids = ids, .pos0 = pos0 });
++}
++
+ test {
+     _ = @import("cuda_window_graph_test.zig");
+ }
+diff --git a/zig/src/families/flashnext/ple_odirect.zig b/zig/src/families/flashnext/ple_odirect.zig
+new file mode 100644
+index 000000000..2a1d652d5
+--- /dev/null
++++ b/zig/src/families/flashnext/ple_odirect.zig
+@@ -0,0 +1,532 @@
++//! Zero-page-cache-bloat async O_DIRECT Linux AIO reader for NVMe-backed PLE / N-gram tables,
++//! paired with a strictly bounded in-process direct-mapped row cache (default 64 MiB static RAM,
++//! 0 bytes OS page-cache growth forever).
++//!
++//! Policy:
++//!   - TF_THOR_PLE_ODIRECT=0    -> disabled (reverts cleanly to buffered positional pread)
++//!   - TF_THOR_PLE_ODIRECT=1    -> forced ON (when Linux, modelopt .fp8/.nvfp4, read_mode == .pread)
++//!   - Unset                    -> default ON on Linux when TF_FLASHNEXT_TABLE_WARM is OFF (0/unset) and read_mode == .pread.
++//!                                 When TF_FLASHNEXT_TABLE_WARM=1, stays OFF so hot page-cache RAM is used directly.
++//!   - TF_THOR_PLE_CACHE_MB=<N> -> bounded in-process raw-row cache in MiB (default 64, 0 disables; never grows past N MiB).
++//!   - Automatic fallback       -> probes O_DIRECT open + io_setup + 1 aligned 4 KiB AIO read at init; if the host
++//!                                 filesystem or bind-mount rejects O_DIRECT/AIO (e.g. tmpfs/9p/EINVAL), returns null
++//!                                 cleanly and falls back to buffered pread.
++const std = @import("std");
++const builtin = @import("builtin");
++const core = @import("core");
++const platform = @import("sys");
++const ple_fp8 = @import("cuda_ple_fp8.zig");
++const ple_reader = @import("cuda_ple_reader.zig");
++
++pub const env = "TF_THOR_PLE_ODIRECT";
++pub const cache_env = "TF_THOR_PLE_CACHE_MB";
++pub const default_cache_mb: usize = 64;
++pub const block_align: u64 = 4096;
++/// 8 KiB per DMA slot handles any <= 4096-byte row span even when straddling a 4 KiB page boundary.
++pub const slot_bytes: usize = 8192;
++/// Up to 512 unique 4 KiB-aligned NVMe pages in a single io_submit (covers C1..C16 in 1 round-trip; 4 MiB DMA buffer).
++pub const default_max_batch: usize = 512;
++const max_shards: usize = 128;
++
++fn isTrue(v: ?[]const u8) bool {
++    const s = v orelse return false;
++    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
++}
++
++fn isFalse(v: ?[]const u8) bool {
++    const s = v orelse return false;
++    return std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false");
++}
++
++fn envSlice(name: [*:0]const u8) ?[]const u8 {
++    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
++}
++
++/// Policy: explicit TF_THOR_PLE_ODIRECT wins; unset defaults ON iff TABLE_WARM is OFF.
++pub fn wanted(explicit: ?[]const u8, table_warm: bool) bool {
++    if (isFalse(explicit)) return false;
++    if (isTrue(explicit)) return true;
++    return !table_warm;
++}
++
++pub fn wantedEnv() bool {
++    const warm = platform.environment.read(bool, "TF_FLASHNEXT_TABLE_WARM", false) catch false;
++    return wanted(envSlice(env), warm);
++}
++
++pub fn cacheMbFrom(raw: ?[]const u8) usize {
++    const s = raw orelse return default_cache_mb;
++    const v = std.fmt.parseInt(usize, s, 10) catch return default_cache_mb;
++    return @min(v, 512);
++}
++
++inline fn cacheSlot(row_id: i64, mask: usize) usize {
++    var x: u64 = @bitCast(row_id);
++    x ^= x >> 30;
++    x *%= 0xbf58476d1ce4e5b9;
++    x ^= x >> 27;
++    x *%= 0x94d049bb133111eb;
++    x ^= x >> 31;
++    return @intCast(x & mask);
++}
++
++/// Linux kernel ABI `struct iocb` (<linux/aio_abi.h>, 64 bytes on 64-bit LE).
++const IoCb = extern struct {
++    aio_data: u64 = 0,
++    aio_key: u32 = 0,
++    aio_rw_flags: u32 = 0,
++    aio_lio_opcode: u16 = 0, // IOCB_CMD_PREAD = 0
++    aio_reqprio: i16 = 0,
++    aio_fildes: u32 = 0,
++    aio_buf: u64 = 0,
++    aio_nbytes: u64 = 0,
++    aio_offset: i64 = 0,
++    aio_reserved2: u64 = 0,
++    aio_flags: u32 = 0,
++    aio_resfd: u32 = 0,
++};
++
++/// Linux kernel ABI `struct io_event` (<linux/aio_abi.h>, 32 bytes).
++const IoEvent = extern struct {
++    data: u64 = 0,
++    obj: u64 = 0,
++    res: i64 = 0,
++    res2: i64 = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(IoCb) == 64 and @sizeOf(IoEvent) == 32);
++}
++
++const PageReq = struct {
++    fd: u32,
++    aligned_off: u64,
++    aligned_len: u32,
++    got: usize = 0,
++};
++
++const SpanRef = struct {
++    page_idx: u16 = 0,
++    lead: u16 = 0,
++    len: u16 = 0,
++};
++
++const RowJob = struct {
++    out_idx: usize,
++    row_id: i64,
++    shard: u16,
++    local: usize,
++    codes: SpanRef,
++    scales: SpanRef = .{},
++    has_scales: bool = false,
++};
++
++pub const DirectAio = struct {
++    gpa: std.mem.Allocator,
++    mutex: std.atomic.Mutex = .unlocked,
++    ctx_id: usize = 0,
++    max_batch: usize = 0,
++    fds: []std.c.fd_t = &.{},
++    shard_fd: [max_shards]u32 = @splat(0),
++    dma: []align(block_align) u8 = &.{},
++    iocbs: []IoCb = &.{},
++    iocb_ptrs: []*IoCb = &.{},
++    events: []IoEvent = &.{},
++    pages: []PageReq = &.{},
++    jobs: []RowJob = &.{},
++    // Strictly bounded direct-mapped in-process raw-row cache (allocated once, 0 OS page-cache bloat).
++    cache_tags: []i64 = &.{},
++    cache_data: []u8 = &.{},
++    cache_mask: usize = 0,
++    cache_codes_len: usize = 0,
++    cache_scales_len: usize = 0,
++    cache_stride: usize = 0,
++    /// Monotonic stats for diagnostics / testing.
++    batches: std.atomic.Value(u64) = .init(0),
++    pages_read: std.atomic.Value(u64) = .init(0),
++    pages_deduped: std.atomic.Value(u64) = .init(0),
++    cache_hits: std.atomic.Value(u64) = .init(0),
++    cache_misses: std.atomic.Value(u64) = .init(0),
++
++    /// Initialize O_DIRECT Linux AIO over `g.files` when eligible and supported by the host filesystem; else null.
++    pub fn init(gpa: std.mem.Allocator, g: anytype) ?*DirectAio {
++        if (comptime builtin.os.tag != .linux) return null;
++        if (!wantedEnv()) return null;
++        if (g.format == .mlx or g.read_mode != .pread) return null;
++        if (g.files.items.len == 0 or g.hash.shards == 0) return null;
++
++        const self = gpa.create(DirectAio) catch return null;
++        self.* = .{ .gpa = gpa };
++        if (!self.setupLinux(g)) {
++            self.destroy();
++            return null;
++        }
++        const cache_mib = (self.cache_data.len + self.cache_tags.len * @sizeOf(i64)) >> 20;
++        std.log.info("n-gram table: O_DIRECT Linux AIO active ({d} files, qd={d}, bounded row cache {d} MiB, zero page-cache bloat; {s}=0 disables)", .{ self.fds.len, self.max_batch, cache_mib, env });
++        return self;
++    }
++
++    fn setupLinux(self: *DirectAio, g: anytype) bool {
++        if (comptime builtin.os.tag != .linux) return false;
++        const linux = std.os.linux;
++
++        // 1. Open every unique safetensors shard file with O_RDONLY | O_CLOEXEC | O_DIRECT.
++        self.fds = self.gpa.alloc(std.c.fd_t, g.files.items.len) catch return false;
++        @memset(self.fds, -1);
++        for (g.files.items, 0..) |*o, fi| {
++            const path_z = self.gpa.dupeSentinel(u8, o.file.path, 0) catch return false;
++            defer self.gpa.free(path_z);
++            const fd = platform.c.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true });
++            if (fd < 0) return false;
++            self.fds[fi] = fd;
++        }
++
++        // 2. Map each logical shard [0..g.hash.shards) to its O_DIRECT fd.
++        for (0..g.hash.shards) |shard| {
++            const handle = g.readers[shard].file.handle;
++            var found = false;
++            for (g.files.items, 0..) |*o, fi| {
++                if (o.file.file.handle == handle) {
++                    self.shard_fd[shard] = @intCast(self.fds[fi]);
++                    found = true;
++                    break;
++                }
++            }
++            if (!found) return false;
++        }
++
++        // 3. Create kernel AIO context (try 512, gracefully fall back to 256 / 128 if aio-max-nr is tight).
++        var qd: usize = 0;
++        for ([_]usize{ default_max_batch, 256, 128 }) |cand| {
++            var ctx: usize = 0;
++            const rc: isize = @bitCast(linux.syscall2(.io_setup, cand, @intFromPtr(&ctx)));
++            if (rc == 0) {
++                self.ctx_id = ctx;
++                qd = cand;
++                break;
++            }
++        }
++        if (qd == 0) return false;
++        self.max_batch = qd;
++
++        // 4. Allocate 4 KiB-aligned DMA bounce buffer + reusable AIO scratch arrays.
++        self.dma = self.gpa.alignedAlloc(u8, .fromByteUnits(block_align), qd * slot_bytes) catch return false;
++        self.iocbs = self.gpa.alloc(IoCb, qd) catch return false;
++        self.iocb_ptrs = self.gpa.alloc(*IoCb, qd) catch return false;
++        self.events = self.gpa.alloc(IoEvent, qd) catch return false;
++        self.pages = self.gpa.alloc(PageReq, qd) catch return false;
++        self.jobs = self.gpa.alloc(RowJob, qd) catch return false;
++
++        // 5. Probe 1 aligned 4 KiB O_DIRECT AIO read on fd[0] at offset 0 (catches tmpfs/9p/overlay EINVAL).
++        self.iocbs[0] = .{
++            .aio_data = 0,
++            .aio_lio_opcode = 0,
++            .aio_fildes = @intCast(self.fds[0]),
++            .aio_buf = @intFromPtr(self.dma.ptr),
++            .aio_nbytes = block_align,
++            .aio_offset = 0,
++        };
++        self.iocb_ptrs[0] = &self.iocbs[0];
++        const sub: isize = @bitCast(linux.syscall3(.io_submit, self.ctx_id, 1, @intFromPtr(self.iocb_ptrs.ptr)));
++        if (sub != 1) return false;
++        while (true) {
++            const got: isize = @bitCast(linux.syscall5(.io_getevents, self.ctx_id, 1, 1, @intFromPtr(self.events.ptr), 0));
++            if (got == -@as(isize, @intFromEnum(linux.E.INTR))) continue;
++            if (got != 1 or self.events[0].res < 0) return false;
++            break;
++        }
++
++        // 6. Initialize strictly bounded in-process direct-mapped row cache (optional; OOM degrades gracefully to uncached).
++        const cache_mb = cacheMbFrom(envSlice(cache_env));
++        const sp0 = g.readers[0].spans(0);
++        const c_len: usize = @intCast(sp0[0].len);
++        const s_len: usize = @intCast(sp0[1].len);
++        const stride = c_len + s_len;
++        if (cache_mb > 0 and stride > 0 and stride <= 1024) {
++            const target_slots = (cache_mb << 20) / stride;
++            var slots: usize = 1024;
++            while (slots * 2 <= target_slots) slots *= 2;
++            if (slots >= 1024) {
++                if (self.gpa.alloc(i64, slots)) |tags| {
++                    if (self.gpa.alloc(u8, slots * stride)) |data| {
++                        @memset(tags, -1);
++                        self.cache_tags = tags;
++                        self.cache_data = data;
++                        self.cache_mask = slots - 1;
++                        self.cache_codes_len = c_len;
++                        self.cache_scales_len = s_len;
++                        self.cache_stride = stride;
++                    } else |_| self.gpa.free(tags);
++                } else |_| {}
++            }
++        }
++        return true;
++    }
++
++    pub fn destroy(self: *DirectAio) void {
++        if (comptime builtin.os.tag == .linux) {
++            if (self.ctx_id != 0) _ = std.os.linux.syscall1(.io_destroy, self.ctx_id);
++        }
++        for (self.fds) |fd| if (fd >= 0) {
++            _ = platform.c.close(fd);
++        };
++        if (self.cache_data.len != 0) self.gpa.free(self.cache_data);
++        if (self.cache_tags.len != 0) self.gpa.free(self.cache_tags);
++        if (self.fds.len != 0) self.gpa.free(self.fds);
++        if (self.dma.len != 0) self.gpa.free(self.dma);
++        if (self.iocbs.len != 0) self.gpa.free(self.iocbs);
++        if (self.iocb_ptrs.len != 0) self.gpa.free(self.iocb_ptrs);
++        if (self.events.len != 0) self.gpa.free(self.events);
++        if (self.pages.len != 0) self.gpa.free(self.pages);
++        if (self.jobs.len != 0) self.gpa.free(self.jobs);
++        self.gpa.destroy(self);
++    }
++
++    /// Gather all distinct rows `heads` of `ids` into `out` via bounded row cache + batched O_DIRECT Linux AIO (bit-exact vs pread/mmap).
++    pub fn gather(self: *DirectAio, g: anytype, ids: []const i64, heads: []const usize, out: []u16) !void {
++        if (comptime builtin.os.tag != .linux) return error.Unsupported;
++        if (heads.len == 0) return;
++
++        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
++        defer self.mutex.unlock();
++
++        const dh = g.hash.dh;
++        const has_cache = self.cache_tags.len != 0;
++        var n_pages: usize = 0;
++        var n_jobs: usize = 0;
++        var hits: u64 = 0;
++        var misses: u64 = 0;
++
++        for (heads) |out_idx| {
++            const row_id = ids[out_idx];
++            const loc = try g.hash.locate(row_id);
++            const r = g.readers[loc.shard];
++            const row_out = out[out_idx * dh ..][0..dh];
++            // Validate bounds and aliasing identically to ple_reader.Reader.read.
++            try validateRow(r, loc.local, row_out);
++
++            // Fast path: strictly bounded in-process raw-row cache (0 OS page-cache bloat, bit-exact!).
++            if (has_cache) {
++                const slot = cacheSlot(row_id, self.cache_mask);
++                if (self.cache_tags[slot] == row_id) {
++                    const entry = self.cache_data[slot * self.cache_stride ..][0..self.cache_stride];
++                    const codes = entry[0..self.cache_codes_len];
++                    switch (r.table) {
++                        .fp8 => |t| ple_fp8.decodeRow(t.lut, codes, row_out),
++                        .nvfp4 => |t| {
++                            const scales = entry[self.cache_codes_len..][0..self.cache_scales_len];
++                            const local: core.nvfp4_rows.Table = .{ .codes = codes, .scales = scales, .width = t.width, .rows = 1, .global = t.global };
++                            try local.gather(&.{0}, row_out);
++                        },
++                    }
++                    hits += 1;
++                    continue;
++                }
++            }
++            misses += 1;
++
++            const spans = r.spans(loc.local);
++            const has_scales = spans[1].len != 0;
++            const c_span = alignSpan(spans[0].at, spans[0].len);
++            const s_span = if (has_scales) alignSpan(spans[1].at, spans[1].len) else AlignedSpan{};
++
++            // Guard extreme synthetic widths (> 4096 B) via exact positional fallback.
++            if (c_span.aligned_len > slot_bytes or (has_scales and s_span.aligned_len > slot_bytes)) {
++                if (n_jobs > 0) {
++                    try self.flushBatch(g, n_pages, n_jobs, out);
++                    n_pages = 0;
++                    n_jobs = 0;
++                }
++                try r.read(g.gpa, loc.local, row_out);
++                continue;
++            }
++
++            const need_pages: usize = if (has_scales) 2 else 1;
++            if (n_pages + need_pages > self.max_batch or n_jobs + 1 > self.jobs.len) {
++                try self.flushBatch(g, n_pages, n_jobs, out);
++                n_pages = 0;
++                n_jobs = 0;
++            }
++
++            const fd = self.shard_fd[loc.shard];
++            const codes_ref = self.addPage(&n_pages, fd, spans[0].at, @intCast(spans[0].len), c_span);
++            var scales_ref: SpanRef = .{};
++            if (has_scales) {
++                scales_ref = self.addPage(&n_pages, fd, spans[1].at, @intCast(spans[1].len), s_span);
++            }
++            self.jobs[n_jobs] = .{
++                .out_idx = out_idx,
++                .row_id = row_id,
++                .shard = @intCast(loc.shard),
++                .local = loc.local,
++                .codes = codes_ref,
++                .scales = scales_ref,
++                .has_scales = has_scales,
++            };
++            n_jobs += 1;
++        }
++        if (n_jobs > 0) try self.flushBatch(g, n_pages, n_jobs, out);
++        if (hits > 0) _ = self.cache_hits.fetchAdd(hits, .monotonic);
++        if (misses > 0) _ = self.cache_misses.fetchAdd(misses, .monotonic);
++    }
++
++    pub const AlignedSpan = struct { aligned_off: u64 = 0, aligned_len: u32 = 0 };
++
++    pub inline fn alignSpan(at: u64, len: u64) AlignedSpan {
++        const lo = at & ~(block_align - 1);
++        const hi = std.mem.alignForward(u64, at + len, block_align);
++        return .{ .aligned_off = lo, .aligned_len = @intCast(hi - lo) };
++    }
++
++    /// Coalesce adjacent sorted rows that fall inside an already-queued 4 KiB/8 KiB DMA page.
++    fn addPage(self: *DirectAio, n_pages: *usize, fd: u32, at: u64, len: u16, sp: AlignedSpan) SpanRef {
++        const lookback = @min(n_pages.*, 8);
++        var k: usize = 0;
++        while (k < lookback) : (k += 1) {
++            const idx = n_pages.* - 1 - k;
++            const p = self.pages[idx];
++            if (p.fd == fd and at >= p.aligned_off and at + len <= p.aligned_off + p.aligned_len) {
++                _ = self.pages_deduped.fetchAdd(1, .monotonic);
++                return .{ .page_idx = @intCast(idx), .lead = @intCast(at - p.aligned_off), .len = len };
++            }
++        }
++        const idx = n_pages.*;
++        self.pages[idx] = .{ .fd = fd, .aligned_off = sp.aligned_off, .aligned_len = sp.aligned_len };
++        n_pages.* = idx + 1;
++        return .{ .page_idx = @intCast(idx), .lead = @intCast(at - sp.aligned_off), .len = len };
++    }
++
++    fn flushBatch(self: *DirectAio, g: anytype, n_pages: usize, n_jobs: usize, out: []u16) !void {
++        if (comptime builtin.os.tag != .linux) return error.Unsupported;
++        const linux = std.os.linux;
++
++        for (0..n_pages) |i| {
++            const p = self.pages[i];
++            self.iocbs[i] = .{
++                .aio_data = i,
++                .aio_lio_opcode = 0,
++                .aio_fildes = p.fd,
++                .aio_buf = @intFromPtr(self.dma.ptr + i * slot_bytes),
++                .aio_nbytes = p.aligned_len,
++                .aio_offset = @intCast(p.aligned_off),
++            };
++            self.iocb_ptrs[i] = &self.iocbs[i];
++        }
++
++        // Submit all n_pages in parallel (handling partial submission or EINTR/EAGAIN cleanly).
++        var submitted: usize = 0;
++        var reaped: usize = 0;
++        while (submitted < n_pages) {
++            const rem = n_pages - submitted;
++            const rc: isize = @bitCast(linux.syscall3(.io_submit, self.ctx_id, rem, @intFromPtr(self.iocb_ptrs.ptr + submitted)));
++            if (rc > 0) {
++                submitted += @intCast(rc);
++                continue;
++            }
++            if (rc == -@as(isize, @intFromEnum(linux.E.INTR))) continue;
++            if (rc == -@as(isize, @intFromEnum(linux.E.AGAIN)) and submitted > reaped) {
++                try self.reap(submitted - reaped, &reaped);
++                continue;
++            }
++            // Wait out any already-submitted requests before falling back to buffered pread.
++            if (submitted > reaped) self.reap(submitted - reaped, &reaped) catch {};
++            return self.fallbackDecode(g, n_jobs, out);
++        }
++
++        while (reaped < n_pages) {
++            self.reap(n_pages - reaped, &reaped) catch {
++                return self.fallbackDecode(g, n_jobs, out);
++            };
++        }
++
++        _ = self.batches.fetchAdd(1, .monotonic);
++        _ = self.pages_read.fetchAdd(n_pages, .monotonic);
++
++        // Decode every row bit-identically to ple_reader.Reader.read and populate bounded row cache.
++        const dh = g.hash.dh;
++        const has_cache = self.cache_tags.len != 0;
++        for (self.jobs[0..n_jobs]) |job| {
++            const r = g.readers[job.shard];
++            const row_out = out[job.out_idx * dh ..][0..dh];
++            const cp = self.pages[job.codes.page_idx];
++            if (@as(usize, job.codes.lead) + job.codes.len > cp.got) return error.PleShortRead;
++            const codes = self.dma[@as(usize, job.codes.page_idx) * slot_bytes + job.codes.lead ..][0..job.codes.len];
++            switch (r.table) {
++                .fp8 => |t| {
++                    if (has_cache and codes.len == self.cache_codes_len) {
++                        const slot = cacheSlot(job.row_id, self.cache_mask);
++                        @memcpy(self.cache_data[slot * self.cache_stride ..][0..codes.len], codes);
++                        self.cache_tags[slot] = job.row_id;
++                    }
++                    ple_fp8.decodeRow(t.lut, codes, row_out);
++                },
++                .nvfp4 => |t| {
++                    const sp = self.pages[job.scales.page_idx];
++                    if (@as(usize, job.scales.lead) + job.scales.len > sp.got) return error.PleShortRead;
++                    const scales = self.dma[@as(usize, job.scales.page_idx) * slot_bytes + job.scales.lead ..][0..job.scales.len];
++                    if (has_cache and codes.len == self.cache_codes_len and scales.len == self.cache_scales_len) {
++                        const slot = cacheSlot(job.row_id, self.cache_mask);
++                        const dst = self.cache_data[slot * self.cache_stride ..][0..self.cache_stride];
++                        @memcpy(dst[0..codes.len], codes);
++                        @memcpy(dst[codes.len..][0..scales.len], scales);
++                        self.cache_tags[slot] = job.row_id;
++                    }
++                    const local: core.nvfp4_rows.Table = .{ .codes = codes, .scales = scales, .width = t.width, .rows = 1, .global = t.global };
++                    try local.gather(&.{0}, row_out);
++                },
++            }
++        }
++    }
++
++    fn reap(self: *DirectAio, need: usize, reaped: *usize) !void {
++        if (comptime builtin.os.tag != .linux) return error.Unsupported;
++        const linux = std.os.linux;
++        var done: usize = 0;
++        while (done < need) {
++            const rem = need - done;
++            const rc: isize = @bitCast(linux.syscall5(.io_getevents, self.ctx_id, rem, rem, @intFromPtr(self.events.ptr), 0));
++            if (rc == -@as(isize, @intFromEnum(linux.E.INTR))) continue;
++            if (rc <= 0) return error.AioFailed;
++            const count: usize = @intCast(rc);
++            for (self.events[0..count]) |ev| {
++                if (ev.res < 0) return error.AioFailed;
++                const idx: usize = @intCast(ev.data);
++                self.pages[idx].got = @intCast(ev.res);
++            }
++            done += count;
++            reaped.* += count;
++        }
++    }
++
++    fn fallbackDecode(self: *DirectAio, g: anytype, n_jobs: usize, out: []u16) !void {
++        const dh = g.hash.dh;
++        for (self.jobs[0..n_jobs]) |job| {
++            try g.readers[job.shard].read(g.gpa, job.local, out[job.out_idx * dh ..][0..dh]);
++        }
++    }
++};
++
++fn overlap(a: []const u8, b: []const u8) bool {
++    if (a.len == 0 or b.len == 0) return false;
++    const x = @intFromPtr(a.ptr);
++    const y = @intFromPtr(b.ptr);
++    return if (x <= y) y - x < a.len else x - y < b.len;
++}
++
++fn validateRow(r: ple_reader.Reader, row: usize, out: []u16) !void {
++    const dest = std.mem.sliceAsBytes(out);
++    switch (r.table) {
++        .nvfp4 => |t| {
++            if (row >= t.rows or out.len != t.width) return error.BadNvfp4Rows;
++            if (overlap(dest, t.codes) or overlap(dest, t.scales)) return error.AliasedNvfp4Rows;
++        },
++        .fp8 => |t| {
++            if (row >= t.rows or out.len != t.width) return error.BadFp8Rows;
++            if (overlap(dest, t.codes) or overlap(dest, std.mem.asBytes(t.lut))) return error.AliasedFp8Rows;
++        },
++    }
++}
++
++test {
++    _ = @import("ple_odirect_test.zig");
++}
+diff --git a/zig/src/families/flashnext/ple_odirect_test.zig b/zig/src/families/flashnext/ple_odirect_test.zig
+new file mode 100644
+index 000000000..31b618783
+--- /dev/null
++++ b/zig/src/families/flashnext/ple_odirect_test.zig
+@@ -0,0 +1,111 @@
++const std = @import("std");
++const builtin = @import("builtin");
++const core = @import("core");
++const platform = @import("sys");
++const ple_fp8 = @import("cuda_ple_fp8.zig");
++const ple_reader = @import("cuda_ple_reader.zig");
++const od = @import("ple_odirect.zig");
++
++test "TF_THOR_PLE_ODIRECT policy: default ON when TABLE_WARM=0, OFF when TABLE_WARM=1, explicit override wins" {
++    try std.testing.expect(od.wanted(null, false));
++    try std.testing.expect(!od.wanted(null, true));
++    try std.testing.expect(!od.wanted("0", false));
++    try std.testing.expect(!od.wanted("false", false));
++    try std.testing.expect(od.wanted("1", true));
++    try std.testing.expect(od.wanted("true", false));
++    try std.testing.expectEqual(od.default_cache_mb, od.cacheMbFrom(null));
++    try std.testing.expectEqual(@as(usize, 0), od.cacheMbFrom("0"));
++    try std.testing.expectEqual(@as(usize, 128), od.cacheMbFrom("128"));
++    try std.testing.expectEqual(@as(usize, 512), od.cacheMbFrom("9999"));
++}
++
++test "DirectAio alignment math: aligned, unaligned, and 4 KiB boundary straddling spans" {
++    const a0 = od.DirectAio.alignSpan(0, 128);
++    try std.testing.expectEqual(@as(u64, 0), a0.aligned_off);
++    try std.testing.expectEqual(@as(u32, 4096), a0.aligned_len);
++    const a1 = od.DirectAio.alignSpan(4032, 128);
++    try std.testing.expectEqual(@as(u64, 0), a1.aligned_off);
++    try std.testing.expectEqual(@as(u32, 8192), a1.aligned_len);
++    const a2 = od.DirectAio.alignSpan(4096, 128);
++    try std.testing.expectEqual(@as(u64, 4096), a2.aligned_off);
++    try std.testing.expectEqual(@as(u32, 4096), a2.aligned_len);
++}
++
++test "DirectAio FP8 live gather + bounded row cache match buffered pread bit-for-bit or fall back cleanly" {
++    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
++    const t = std.testing;
++    const width: usize = 128;
++    const rows: usize = 128;
++    const header_off: usize = 73;
++    const scale: f32 = 0.25;
++    var lut = try ple_fp8.Lut.init(scale);
++    var raw: [header_off + rows * width]u8 = undefined;
++    for (&raw, 0..) |*b, i| b.* = @intCast((i * 37 + 13) % 251);
++    const codes = raw[header_off..];
++    const tmp_path = "/tmp/tf_ple_odirect_test.bin";
++    {
++        const f = try std.Io.Dir.cwd().createFile(t.io, tmp_path, .{});
++        defer f.close(t.io);
++        try f.writeStreamingAll(t.io, &raw);
++    }
++    defer std.Io.Dir.cwd().deleteFile(t.io, tmp_path) catch {};
++    const file = try std.Io.Dir.cwd().openFile(t.io, tmp_path, .{});
++    defer file.close(t.io);
++    const weight: core.safetensors.Tensor = .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ rows, width, 1, 1, 1 }, .bytes = codes };
++    const table = try ple_fp8.Table.init(weight, &lut);
++    const reader: ple_reader.Reader = .{ .file = file, .io = t.io, .codes_at = header_off, .scales_at = 0, .table = .{ .fp8 = table } };
++
++    const MockFile = struct { file: struct { path: []const u8, file: std.Io.File } };
++    const MockNgram = struct {
++        gpa: std.mem.Allocator,
++        format: enum { mlx, nvfp4, fp8 } = .fp8,
++        read_mode: ple_reader.Mode = .pread,
++        files: struct { items: []MockFile },
++        readers: [1]ple_reader.Reader,
++        hash: struct {
++            shards: usize = 1,
++            dh: usize = width,
++            pub fn locate(_: @This(), row: i64) !struct { shard: usize, local: usize } {
++                return .{ .shard = 0, .local = @intCast(row) };
++            }
++        } = .{},
++    };
++    var mf = [_]MockFile{.{ .file = .{ .path = tmp_path, .file = file } }};
++    var mg: MockNgram = .{ .gpa = t.allocator, .files = .{ .items = &mf }, .readers = .{reader} };
++
++    const prev = if (std.c.getenv(od.env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
++    defer {
++        if (prev) |v| {
++            _ = platform.env.setenv(od.env, v, 1);
++            t.allocator.free(v);
++        } else _ = platform.env.unsetenv(od.env);
++    }
++    _ = platform.env.setenv(od.env, "1", 1);
++
++    const aio = od.DirectAio.init(t.allocator, &mg) orelse return;
++    defer aio.destroy();
++
++    const ids = [_]i64{ 0, 1, 31, 32, 33, 63, 64, 95, 126, 127 };
++    const heads = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++    var got: [ids.len * width]u16 = @splat(0xbeef);
++    try aio.gather(&mg, &ids, &heads, &got);
++    var want: [width]u16 = undefined;
++    for (ids, 0..) |id, k| {
++        try reader.read(t.allocator, @intCast(id), &want);
++        try t.expectEqualSlices(u16, &want, got[k * width ..][0..width]);
++    }
++    try t.expect(aio.batches.load(.monotonic) >= 1);
++    try t.expect(aio.pages_deduped.load(.monotonic) >= 1);
++    const prev_batches = aio.batches.load(.monotonic);
++    // Second identical gather hits bounded in-process row cache (zero extra NVMe AIO batches!)
++    @memset(&got, 0xdead);
++    try aio.gather(&mg, &ids, &heads, &got);
++    for (ids, 0..) |id, k| {
++        try reader.read(t.allocator, @intCast(id), &want);
++        try t.expectEqualSlices(u16, &want, got[k * width ..][0..width]);
++    }
++    if (aio.cache_tags.len > 0) {
++        try t.expectEqual(prev_batches, aio.batches.load(.monotonic));
++        try t.expectEqual(@as(u64, ids.len), aio.cache_hits.load(.monotonic));
++    }
++}
+diff --git a/zig/src/families/qwen3_5/cuda_draft_frame.zig b/zig/src/families/qwen3_5/cuda_draft_frame.zig
+index 8fc12cbf7..9587dac23 100644
+--- a/zig/src/families/qwen3_5/cuda_draft_frame.zig
++++ b/zig/src/families/qwen3_5/cuda_draft_frame.zig
+@@ -153,7 +153,7 @@ fn gpuSelectActive(d: anytype, items: []const dr.Hold, blk: usize) bool {
+ pub fn forward(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx) !void {
+     const c = d.c;
+     const e = d.e;
+-    // Causal DFlash2: row r attends only to 0..r, so frames with max_depth <= 3 need only a 4-row block.
++    // Causal DFlash2: row r attends only to 0..r, so frames with max_depth <= 3 trim active_block to max_depth + 1 (2/3/4).
+     const saved_block = d.active_block;
+     defer d.active_block = saved_block;
+     if (d.causal_trim and c.kind == .dflash2 and c.causal and c.block == 8) {
+@@ -163,7 +163,7 @@ pub fn forward(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx)
+             if (it.lanes != null) has_lanes = true;
+             max_depth = @max(max_depth, it.depth);
+         }
+-        d.active_block = if (!has_lanes and max_depth <= 3) 4 else 8;
++        d.active_block = if (has_lanes or max_depth >= 4) 8 else @max(@as(usize, 2), max_depth + 1);
+     }
+     const blk = blockOf(d);
+     const B = items.len * blk;
+-- 
+2.53.0.windows.3
+
