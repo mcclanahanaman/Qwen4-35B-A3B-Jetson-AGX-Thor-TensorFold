@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the dual-shape (80B + 35B) sm_110a TensorFold CUDA server from source:
-# upstream TensorFold v1.3.8 (fb00ac31e) + this repository's 40 atomic patches (0001-0040).
+# upstream TensorFold v1.3.8 (fb00ac31e) + this repository's 41 atomic patches (0001-0041).
 #
 # Requirements: Zig 0.17.0, CUDA 13.x (nvcc), git.
 # Usage: scripts/build.sh [--with-media] [WORKDIR]   (default: ./build)
@@ -31,7 +31,7 @@ if [ ! -d "$WORK/TensorFold/.git" ]; then
 fi
 
 cd "$WORK/TensorFold"
-if ! git log -1 --format=%s | grep -q 'thor(v0.6):'; then
+if ! git log -1 --format=%s | grep -q 'thor(v0.6.1):'; then
   git checkout -q "$BASE"
   git -c user.name=recipe -c user.email=recipe@localhost am "$HERE"/patches/*.patch
 fi

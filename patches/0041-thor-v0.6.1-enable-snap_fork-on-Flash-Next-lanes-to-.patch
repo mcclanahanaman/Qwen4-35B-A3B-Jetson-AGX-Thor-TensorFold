@@ -1,0 +1,120 @@
+From 95e78386b78d4f755a8744bd7d93940c1557fc2d Mon Sep 17 00:00:00 2001
+From: Brendan McClanahan <35413349+mcclanahanaman@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:50:36 -0500
+Subject: [PATCH] thor(v0.6.1): enable snap_fork on Flash Next lanes to prevent
+ poisoned swarm prefix snapshots
+
+- Set pub const snap_fork = true in zig/src/families/flashnext/cuda_lanes.zig so arbitrary-row MTP (lookahead=1) snapshots cut learned prefix forks at part - 1 instead of writing poisoned snapshots at the divergent token boundary
+- Add host unit test in zig/src/native/cuda_snaps_test.zig verifying multi-agent mid-message divergence resumes cleanly at part - 1 with zero duplicate poisoned marks
+- Add host unit test in zig/src/server/prompt_cache_ssd_test.zig verifying 16-lane, 32 GiB RAM, 32 GiB NVMe SSD spill tier CLI argument mapping
+- Verified: 244/244 Zig 0.17.0 host unit tests PASS (test-kv-pool 126/126, test-flashnext-loader-host 46/46, test-flashnext-vision-contracts-host 15/15, test-snap-fork-host 18/18, test-prompt-cache-ssd-host 39/39)
+---
+ zig/src/families/flashnext/cuda_lanes.zig |  2 +
+ zig/src/native/cuda_snaps_test.zig        | 20 +++++++++
+ zig/src/server/prompt_cache_ssd_test.zig  | 49 +++++++++++++++++++++++
+ 3 files changed, 71 insertions(+)
+
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 1fdc8a324..6a0f2bee2 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -35,6 +35,8 @@ pub fn Namespace(comptime Tri: type) type {
+         pub const snap_bytes = snaps.bytes;
+         pub const snap_repeat_min: u32 = 16;
+         pub const snap_intermediate = snap.ladder;
++        /// Unplanned arbitrary-row snapshots with MTP lookahead=1: cut learned forks at part - 1 so later requests resume.
++        pub const snap_fork = true;
+         pub const snap_save = snaps.save;
+         pub const snap_restore = snaps.restore;
+         pub const snap_drop = snaps.drop;
+diff --git a/zig/src/native/cuda_snaps_test.zig b/zig/src/native/cuda_snaps_test.zig
+index 3fa83efd5..45075f7b5 100644
+--- a/zig/src/native/cuda_snaps_test.zig
++++ b/zig/src/native/cuda_snaps_test.zig
+@@ -87,6 +87,26 @@ test "snap fork: a family that opts in keeps where the questions part, and the n
+     try std.testing.expectEqual(@as(u32, 16), planned.from[2]);
+ }
+ 
++test "snap fork: Flash Next opts in so multi-agent prompts parting mid-message resume at part - 1 instead of saving poisoned marks" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const Flash = @import("flashnext").native;
++    const rules = cacheRules(Flash);
++    try std.testing.expect(rules.fork and !rules.planned and rules.lookahead == 1);
++    // Without a rewind boundary (e.g., shared doc/bible inside user message): Req 2 learns fork at 1003, Req 3 resumes at 1003.
++    const missed = try questions(Flash, a, 4, 1000, 2, false);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 1003 }, &missed.from);
++    try std.testing.expectEqualSlices(u32, &.{ 1003, 1006 }, missed.marks[1]);
++    // With a system rewind boundary (e.g., Thor-Forge swarm): Req 2 learns clean fork at 1299 (part - 1), Req 3 resumes at 1299.
++    const resumed = try questions(Flash, a, 300, 1000, 300, true);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 299, 1299 }, &resumed.from);
++    try std.testing.expectEqualSlices(u32, &.{ 1299, 1600 }, resumed.marks[1]);
++    try std.testing.expectEqualSlices(u32, &.{1600}, resumed.marks[2]);
++    // Exactly one fork state kept (1299), zero duplicate poisoned marks at 1300.
++    try std.testing.expectEqualSlices(u32, &.{ 299, 1299, 1600, 1600, 1600 }, resumed.kept);
++}
++
+ test "CUDA warm rules: a warm end stays usable only where a family declares it, and its own wait comes through" {
+     const Both = struct {
+         pub const warm_quiet: u64 = 7;
+diff --git a/zig/src/server/prompt_cache_ssd_test.zig b/zig/src/server/prompt_cache_ssd_test.zig
+index d4cbac4de..b6fe67fa2 100644
+--- a/zig/src/server/prompt_cache_ssd_test.zig
++++ b/zig/src/server/prompt_cache_ssd_test.zig
+@@ -281,3 +281,52 @@ test "SSD spill tier: save, eviction spill, atomic rename, reload exact, mismatc
+         try std.testing.expect(r.states.items.len <= 1);
+     }
+ }
++
++test "SSD spill tier: Thor production KV-opt CLI args parse and map to 16 lanes, 32 GiB RAM, 32 GiB NVMe spill, 20 GiB free floor, 64 GiB daily cap" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++    const argv = [_][]const u8{
++        "/hf/radixark-qwen4-35b-a3b-nvfp4",
++        "--name",
++        "qwen4-35b-a3b",
++        "--host",
++        "127.0.0.1",
++        "--port",
++        "8010",
++        "--context",
++        "262144",
++        "--parallel",
++        "16",
++        "--prompt-cache-gib",
++        "32",
++        "--learn-min-free-gib",
++        "20",
++        "--learn-daily-gib",
++        "64",
++        "--no-update-check",
++        "--vision",
++        "--vision-max-images",
++        "16",
++        "--vision-image-tokens",
++        "16384",
++        "--vision-video-tokens",
++        "16384",
++    };
++    var parsed = try cli.parse(a, &argv, &u);
++    // Standalone test root has no backend `serves` table (live CUDA binary serves --spill-gib -> ssd flags enabled).
++    try std.testing.expect(try ssd.flag(a, &parsed, "--prompt-cache-ssd-dir", "/cache/prefix-ssd", &u));
++    try std.testing.expect(try ssd.flag(a, &parsed, "--prompt-cache-ssd-gib", "32", &u));
++    const req = try cli.request(a, parsed.model, "qwen4_exp", parsed);
++    try std.testing.expectEqual(@as(u32, 16), req.lanes);
++    try std.testing.expect(req.lanes_fixed);
++    try std.testing.expectEqual(@as(?f64, 32.0), req.prompt_cache_gib);
++    try std.testing.expectEqual(rows.Spill.evicted, req.spill);
++    try std.testing.expect(req.learn_conversations);
++    try std.testing.expectEqualStrings("/cache/prefix-ssd", req.learn.?);
++    try std.testing.expectEqual(@as(f64, 32.0), req.learn_gib);
++    try std.testing.expectEqual(@as(f64, 20.0), req.learn_min_free_gib);
++    try std.testing.expectEqual(@as(f64, 64.0), req.learn_daily_gib);
++    try std.testing.expect(req.vision != null);
++}
+-- 
+2.53.0.windows.3
+

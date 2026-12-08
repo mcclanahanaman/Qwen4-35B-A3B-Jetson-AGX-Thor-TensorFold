@@ -5,6 +5,10 @@
 **Target Hardware:** NVIDIA Jetson AGX Thor (`sm_110a`, 20 SMs, `128 GB` 256-bit LPDDR5X, `273 GB/s` spec / `253.4 GB/s` STREAM, `2,070` FP4 TFLOPS, `40–130 W` TDP, `$5,499` MSRP)  
 **Default Checkpoint:** [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) with EAQ-RHT4 v2 (`--eaq`), NVFP4 KV cache, and `O_DIRECT` AIO NVMe PLE offload (optional drafter: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
 
+> **`v0.6.1` Update (Patch `0041`, 2026-12-08):**
+> - **Swarm Prefix Reuse Fix (`snap_fork = true`):** Enables `pub const snap_fork = true;` on Flash Next CUDA lanes (`zig/src/families/flashnext/cuda_lanes.zig`) so arbitrary-row MTP (`lookahead=1`) snapshots cut learned prefix forks at `part - 1`, eliminating poisoned mid-message divergence snapshots on Request 3+ (verified with `244/244` Zig 0.17.0 host tests).
+> - **Multi-Agent KV Cache & NVMe Spill Tier:** Complements `scripts/serve.sh` defaults with recommended high-concurrency KV-cache production overrides (`--parallel 16`, `--prompt-cache-gib 32`, `--prompt-cache-ssd-dir <dir> --prompt-cache-ssd-gib 32 --learn-min-free-gib 20 --learn-daily-gib 64`, `TF_CACHE_EVICT=decayed_resume`, `TF_PROMPT_INTERMEDIATE=1`, `TENSORFOLD_RESTORE_PREFETCH=4`) for zero-write-when-warm NVMe SSD prefix-cache spill and multi-agent reuse.
+
 ---
 
 ## Executive Highlights
