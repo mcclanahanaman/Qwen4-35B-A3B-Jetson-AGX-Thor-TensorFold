@@ -1,31 +1,32 @@
 <p align="center">
-  <img src="results/x-qwen4-card-4-phase4-update.png" alt="Qwen4-35B-A3B on Jetson AGX Thor — Thor Forge v0.6 Release: 743.5 tok/s C64 MTP Decode (802.9 sum_stream), 590.2 C32 MTP, Mia-Verified Quality, 85.6 GiB Free RAM" width="100%">
+  <img src="results/x-qwen4-card-4-phase4-update.png" alt="Qwen4-35B-A3B on Jetson AGX Thor — Thor Forge v0.6.1 Release: 743.5 tok/s C64 MTP Decode, 590.2 C32 MTP, 99% Warm KV Hit / 61 ms TTFT, Mia-Verified Quality, 85.6 GiB Free RAM" width="100%">
 </p>
 
-# Qwen4-35B-A3B (NVFP4) + DFlash2 / MTP on Jetson AGX Thor (`sm_110a`), with TensorFold (`v0.6`)
+# Qwen4-35B-A3B (NVFP4) + DFlash2 / MTP on Jetson AGX Thor (`sm_110a`), with TensorFold (`v0.6.1`)
 
-Turnkey, dual-shape native Zig + CUDA (`sm_110a`) inference package for serving [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on **NVIDIA Jetson AGX Thor** (`128 GB` 256-bit LPDDR5X, `273 GB/s` spec / `253.4 GB/s` STREAM, `20 SMs`, `2,070` FP4 TFLOPS, `40–130 W` module TDP, `$5,499` MSRP) using the [TensorFold](https://github.com/ashhart/TensorFold) native CUDA engine (**`v1.3.8` + Thor Forge `v0.6` `sm_110a` stack**).
+Turnkey, dual-shape native Zig + CUDA (`sm_110a`) inference package for serving [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on **NVIDIA Jetson AGX Thor** (`128 GB` 256-bit LPDDR5X, `273 GB/s` spec / `253.4 GB/s` STREAM, `20 SMs`, `2,070` FP4 TFLOPS, `40–130 W` module TDP, `$5,499` MSRP) using the [TensorFold](https://github.com/ashhart/TensorFold) native CUDA engine (**`v1.3.8` + Thor Forge `v0.6.1` `sm_110a` stack**).
 
-> **Thor Forge `v0.6` (`tensorfold-native` `sha256: a0502283...`):** Full technical release notes, clean-room audit receipts, and exact reproducibility checklist live in [docs/RELEASE_NOTES_v0.6.md](docs/RELEASE_NOTES_v0.6.md). Cleanly scoped `sm_110a` support (zero behavioral change on `sm_120`/`sm_121`) is prepared for upstream coordination on [`ashhart/TensorFold#6281`](https://github.com/ashhart/TensorFold/issues/6281).
+> **Thor Forge `v0.6.1` (`tensorfold-native` `sha256: dc5bb449...`, `41` atomic patches `0001–0041`):** Adds `snap_fork = true` on Flash Next lanes (patch `0041`) plus a production **`32 GiB` RAM + `32 GiB` NVMe SSD** prefix-cache spill recipe (`98.7–99.1%` live multi-agent prefix hit, `56–62 ms` warm TTFT, `16` parallel slots, `~84.5 GiB` RAM free). Full technical release notes, clean-room audit receipts, and reproducibility checklist live in [docs/RELEASE_NOTES_v0.6.md](docs/RELEASE_NOTES_v0.6.md). Cleanly scoped `sm_110a` support (zero behavioral change on `sm_120`/`sm_121`) is prepared for upstream coordination on [`ashhart/TensorFold#6281`](https://github.com/ashhart/TensorFold/issues/6281).
 
 ---
 
-## Executive Highlights (`v0.6` Clean-Room Audited)
+## Executive Highlights (`v0.6.1` Clean-Room Audited)
 
-- **64-Agent Swarm MTP (`+13.1%` vs. `v0.5.1`, `+31σ`):** **`743.5 tok/s`** aggregate decode (`666.8` wall / **`802.9 tok/s`** `sum_stream`, `12.5 tok/s/agent`, 3-rep median `[740.0..746.5]`, `64/64 OK` across `3/3` runs) while cutting `p50` TTFT by **`-16.6%`** (`6,060.9 → 5,053.4 ms`).
-- **32-Agent Swarm MTP (`+12.5%` vs. `v0.5.1`):** **`590.2 tok/s`** aggregate decode (`533.5` wall / **`617.9 tok/s`** `sum_stream`, `19.3 tok/s/agent`, 3-rep median `[586.4..597.9]`, `32/32 OK`).
+- **64-Agent Swarm MTP (`+13.1%` vs. `v0.5.1`, `+31σ`):** **`743.5 tok/s`** aggregate decode (`666.8` wall, `12.5 tok/s/agent`, 3-rep median `[740.0..746.5]`, `64/64 OK` across `3/3` runs) while cutting `p50` TTFT by **`-16.6%`** (`6,060.9 → 5,053.4 ms`).
+- **32-Agent Swarm MTP (`+12.5%` vs. `v0.5.1`):** **`590.2 tok/s`** aggregate decode (`533.5` wall, `19.3 tok/s/agent`, 3-rep median `[586.4..597.9]`, `32/32 OK`).
 - **16-Agent Swarm MTP (`+21.7%` to `+28.1%` vs. `v0.4.0`):** `conc_sweep` 256-token swarm hits **`483.5 tok/s` wall (`507.4` decode)** on code and **`454.9 tok/s` wall (`475.3` decode)** on prose (up from `397.4` / `355.2` in `v0.4.0`).
-- **High-Concurrency DFlash2 (`+9.0%` to `+12.3%` + Graph-Pooling Fix):** 512-token Forge swarms hit **`487.9 tok/s`** decode (`514.4` `sum_stream`) at C16, **`598.4 tok/s`** (`644.4` `sum_stream`, `+12.3%`) at C32, and **`693.8 tok/s`** (`772.2` `sum_stream`, `+9.0%`) at C64. Fixed a latent multi-stream DFlash2 `CUDA_ERROR_ILLEGAL_ADDRESS (700)` graph-pooling bug (`SharedKey.initPooled` gated on `!cuda_batch_taps.on()`).
+- **High-Concurrency DFlash2 (`+9.0%` to `+12.3%` + Graph-Pooling Fix):** 512-token Forge swarms hit **`487.9 tok/s`** decode at C16, **`598.4 tok/s`** (`+12.3%`) at C32, and **`693.8 tok/s`** (`+9.0%`) at C64. Fixed a latent multi-stream DFlash2 `CUDA_ERROR_ILLEGAL_ADDRESS (700)` graph-pooling bug (`SharedKey.initPooled` gated on `!cuda_batch_taps.on()`).
+- **Production KV Prefix Cache & `snap_fork` (`v0.6.1`):** Enabling `snap_fork = true` on Flash Next lanes (`0041`) with `--parallel 16 --prompt-cache-gib 32 --prompt-cache-ssd-gib 32` + `TF_CACHE_EVICT=decayed_resume` achieves **`98.7–99.1%` live multi-agent prefix cache hits** and **`56–62 ms` warm TTFT** (`7×–9.6×` faster than cold) with clean `part - 1` divergence forks and `84.5–85.4 GiB` unified RAM still free.
 - **1M Context, NVFP4 KV & `+1.6 GiB` More Free RAM:** Production `--context 262144 --parallel 5 --vision` leaves **`85.6 GiB` unified RAM free** (`40,179 MB` system used — **`+1.6 GiB` more free RAM** than `v0.4.0`'s `~84 GiB`), with native `sm_110a` NVFP4 KV cache supporting up to `1M` context and `64` lanes.
 - **Vision & Cold Prefill:** `1080p JPG` **`512.0 ms`** (`-1.1%` vs. `v0.5.1`), `1080p PNG` **`521.1 ms`**, `4K JPG` **`1,206.6 ms`** (rep 2 `1,183 ms`, `20×` faster than baseline); cold prefill **`6,814.9 / 7,567.4 / 7,369.2 tok/s`** at `8K / 16K / 32K` (`+1.0–1.5%` faster than `v0.5.1`, `+18–37%` faster than DGX Spark FP8; see transparent `v0.4.0` trade-off table below).
-- **Hard Guardrails:** **`0` `compute-sanitizer --tool memcheck` errors** (MTP ungraphed C1/C4/C20 + DFlash2 ungraphed & graphed C1/C4/C8), **`0` new register spills** across `197` audited functions (`31/31` new/modified `LOCAL: 0, STACK: 0`), **`187/187` Zig 0.17.0 host tests PASS**, and **`100%` bit-exact `Plain === MTP === DFlash2` & `C1 === C32 === C64`**.
+- **Hard Guardrails:** **`0` `compute-sanitizer --tool memcheck` errors** (MTP ungraphed C1/C4/C20 + DFlash2 ungraphed & graphed C1/C4/C8), **`0` new register spills** across `197` audited functions (`31/31` new/modified `LOCAL: 0, STACK: 0`), **`244/244` Zig 0.17.0 host tests PASS** (`test-kv-pool`, `test-flashnext-loader-host`, `test-flashnext-vision-contracts-host`, `test-snap-fork-host`, `test-prompt-cache-ssd-host`), and **`100%` bit-exact `Plain === MTP === DFlash2` & `C1 === C32 === C64`**.
 
 ---
 
 ## Head-to-Head vs. Mia AI Lab DGX Spark FP8 Recipe (`v1.1`)
 
 <p align="center">
-  <img src="results/x-qwen4-card-1-h2h.png" alt="Jetson AGX Thor Forge v0.6 vs. Mia AI Lab DGX Spark FP8 v1.1 — Throughput Scaling, Mia Quality Suite Parity, and 2,546-Position Exact BF16 ΔNLL CI Plot" width="100%">
+  <img src="results/x-qwen4-card-1-h2h.png" alt="Jetson AGX Thor Forge v0.6.1 vs. Mia AI Lab DGX Spark FP8 v1.1 — Throughput Scaling, KV Cache & snap_fork, Mia Quality Suite Parity, and 2,546-Position Exact BF16 ΔNLL CI Plot" width="100%">
 </p>
 
 Evaluated against [Mia's AI Lab `Qwen4-35B-A3B` FP8 DGX Spark Recipe (`v1.1`, 2026-12-06)](https://github.com/MiaAI-Lab) (`$6,950` 48-SM `sm_121` DGX Spark, `Qwen/Qwen4-35B-A3B-FP8`, `512K` FP8 KV, `PARALLEL=16` max) using Mia's exact open-source quality scripts (`scripts/quality_check.py`, `scripts/hard_quality_eval.py`), long-context needle recall up to `140,371` tokens, TensorFold's 228-item `tools/quality_suite.py`, and 2,546-position exact BF16 teacher-forced scoring (`flashnext-score-35b`):
@@ -91,11 +92,11 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dfla
 # Compiles TensorFold v1.3.8 + Thor sm_110a patches + libtfgrammar, NVDEC libtfvideo, libturbojpeg, libwebp:
 scripts/build.sh --with-media
 
-# Run Zig 0.17.0 host unit tests (187/187 PASS):
-zig build test-kv-pool test-flashnext-loader-host test-flashnext-vision-contracts-host --summary all
+# Run Zig 0.17.0 host unit tests (244/244 PASS):
+zig build test-kv-pool test-flashnext-loader-host test-flashnext-vision-contracts-host test-snap-fork-host test-prompt-cache-ssd-host --summary all
 
 # Optional: pack one self-contained distributable Thor tarball (bin + lib + serve.sh + SHA256SUMS):
-scripts/package_release.sh v0.6.0-thor-sm110a
+scripts/package_release.sh v0.6.1-thor-sm110a
 ```
 
 ### 3. Serve (`TF_FLASHNEXT_TABLE_WARM=0` NVMe `O_DIRECT` PLE Default)
@@ -103,10 +104,10 @@ scripts/package_release.sh v0.6.0-thor-sm110a
 # Recommended Default: EAQ-RHT4 v2 + DFlash2 + Vision (best solo speed & 20x vision)
 scripts/serve.sh start --vision
 
-# Multi-Agent / Zero-Extra-Drafter Production Default (262K x 5, 85.6 GiB RAM free):
-scripts/serve.sh start --mtp --eaq --vision
+# Multi-Agent Production Default (v0.6.1: 16 slots, 32 GiB RAM + 32 GiB NVMe prefix cache, snap_fork):
+PARALLEL=16 PROMPT_CACHE_GIB=32 scripts/serve.sh start --mtp --eaq --vision --prompt-cache-ssd-dir /cache/prefix-ssd --prompt-cache-ssd-gib 32
 
-# High-Concurrency 64-Agent Swarm (743.5 tok/s MTP decode / 802.9 sum_stream):
+# High-Concurrency 64-Agent Swarm (743.5 tok/s MTP decode):
 CONTEXT=8192 PARALLEL=64 PROMPT_CACHE_GIB=2 scripts/serve.sh start --mtp --eaq
 
 # Pure OCP MXFP8 (zero 4-bit dense weights):
